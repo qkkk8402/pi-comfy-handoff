@@ -80,6 +80,46 @@ test("waits for exact prompt history and returns output references", async () =>
   });
 });
 
+test("retries transient history and queue reads without resubmitting the job", async () => {
+  let historyReads = 0;
+  let queueReads = 0;
+  await serve((req, res) => {
+    assert.equal(req.method, "GET");
+    if (req.url === "/history/prompt-1") {
+      historyReads++;
+      if (historyReads === 1) sendJson(res, { error: "temporarily unavailable" }, 503);
+      else if (historyReads === 2) sendJson(res, {});
+      else sendJson(res, { "prompt-1": { status: { status_str: "success", completed: true } } });
+    } else {
+      assert.equal(req.url, "/queue");
+      queueReads++;
+      if (queueReads === 1) req.socket.destroy();
+      else sendJson(res, { queue_running: [[0, "prompt-1"]], queue_pending: [] });
+    }
+  }, async (baseUrl) => {
+    const client = new ComfyClient(baseUrl, { pollMs: 1 });
+    assert.equal((await client.wait("prompt-1")).promptId, "prompt-1");
+    assert.equal(historyReads, 3);
+    assert.equal(queueReads, 2);
+  });
+});
+
+test("keeps the job outcome unknown after one retry, and does not retry malformed history", async () => {
+  let reads = 0;
+  let status = 503;
+  await serve((_req, res) => {
+    reads++;
+    sendJson(res, [], status);
+  }, async (baseUrl) => {
+    const client = new ComfyClient(baseUrl, { pollMs: 1 });
+    await assert.rejects(client.wait("prompt-1"), { name: "OutcomeUnknown", message: /HTTP 503/ });
+    assert.equal(reads, 2);
+    status = 200;
+    await assert.rejects(client.wait("prompt-1"), { name: "OutcomeUnknown", message: /history response must be an object/ });
+    assert.equal(reads, 3);
+  });
+});
+
 test("waits for long-running generations when generationMs is zero", async () => {
   let polls = 0;
   let release!: () => void;

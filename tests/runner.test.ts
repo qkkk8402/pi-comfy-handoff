@@ -25,7 +25,7 @@ class Comfy implements ComfyAdapter {
   async wait(promptId: string, _progress?: (value: unknown) => void, _signal?: AbortSignal) { this.calls.push(`wait:${promptId}`); this.waitStarted?.(); await this.gate; if (this.unknownAfterCancel) throw new OutcomeUnknown('cancelled prompt has no history'); this.q.running = []; return { promptId, outputs: [`${promptId}.png`] }; }
   async cancel(id: string) { this.calls.push(`cancel:${id}`); this.q = { running: [], pending: [] }; }
   async free() { this.calls.push('free'); }
-  async waitForRelease() { this.calls.push('released'); }
+  async waitForRelease(_minFreeMiB?: number) { this.calls.push('released'); }
 }
 async function setup(fn: (runner: Runner, llama: Llama, comfy: Comfy, config: HostConfig) => Promise<void>) {
   const stateDir = await mkdtemp(join(process.cwd(), 'work', 'runner-test-'));
@@ -54,6 +54,29 @@ test('single and batch generation unloads once, frees ComfyUI, then restores the
     assert.deepEqual(llama.calls, ['unload:pi-model', 'load:pi-model']);
     assert.deepEqual(comfy.calls.filter(x => x === 'free' || x === 'released'), ['released', 'free', 'released']);
     assert.deepEqual((await runner.status()).state, 'complete');
+  });
+});
+
+test('insufficient generation VRAM skips submission and safely restores the LLM using the existing recovery threshold', async () => {
+  await setup(async (runner, llama, comfy, config) => {
+    config.generationMinFreeMiB = 9000;
+    config.minFreeMiB = 1500;
+    const thresholds: Array<number | undefined> = [];
+    const release = comfy.waitForRelease.bind(comfy);
+    comfy.waitForRelease = async minFreeMiB => {
+      thresholds.push(minFreeMiB);
+      if (minFreeMiB === config.generationMinFreeMiB) throw new Error('generation VRAM headroom is below the configured minimum');
+      await release(minFreeMiB);
+    };
+
+    const result = await runner.generate([workflow]);
+
+    assert.equal(result.state, 'failed');
+    assert.match(result.error ?? '', /generation VRAM headroom is below the configured minimum/);
+    assert.deepEqual(thresholds, [9000, 1500]);
+    assert.equal(comfy.calls.some(value => value.startsWith('submit:')), false);
+    assert.equal(llama.models[0]!.status, 'loaded');
+    assert.ok(comfy.calls.includes('free'));
   });
 });
 

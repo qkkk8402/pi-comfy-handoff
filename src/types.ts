@@ -23,6 +23,7 @@ export interface HostConfig {
   stateDir: string;
   llamaModel?: string; comfyApiKey?: string; llamaApiKey?: string;
   minFreeMiB?: number;
+  generationMinFreeMiB?: number;
   timeouts: { requestMs: number; modelMs: number; generationMs: number; settleMs: number; pollMs: number };
 }
 export interface ManagerConfig extends HostConfig {

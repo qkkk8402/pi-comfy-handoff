@@ -6,11 +6,14 @@ import { ComfyClient } from './comfy.js';
 import { ManagerClient, ManagerHttpError, type RunState } from './manager-client.js';
 import { projectFile, readProjectJson, writeProjectJson } from './files.js';
 import { applyWorkflowPatch, summarizeApiWorkflow, validateApiWorkflow, type WorkflowPatch } from './workflow.js';
+import { listComfyPresets, prepareComfyPreset } from './presets.js';
+import { readProjectImagePreview } from './extension-preview.js';
 import type { Workflow } from './types.js';
 
-const text = (value: unknown): { content: [{ type: 'text'; text: string }]; details: unknown; terminate?: boolean } => ({ content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }], details: value });
+type ExtensionContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
+const text = (value: unknown): { content: ExtensionContent[]; details: unknown; terminate?: boolean } => ({ content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }], details: value });
 const TERMINAL = new Set(['complete', 'failed', 'cancelled']);
-const COMFY_TOOLS = ['comfy_upload', 'comfy_inspect', 'comfy_workflow', 'comfy_server_workflow', 'comfy_validate', 'comfy_generate'] as const;
+const COMFY_TOOLS = ['comfy_upload', 'comfy_inspect', 'comfy_workflow', 'comfy_server_workflow', 'comfy_validate', 'comfy_presets', 'comfy_generate'] as const;
 interface LocalRun { version: 1; id: string; startedAt: number; downloaded: Record<string, string> }
 interface Runtime { manager: ManagerClient; comfy: ComfyClient }
 interface SetupContext extends AuthContext { cwd: string; isIdle(): boolean; ui: { input(prompt: string, value: string): Promise<string | undefined>; notify(message: string, level?: string): void } }
@@ -139,24 +142,59 @@ export default function extension(pi: ExtensionAPI): void {
     },
   });
   pi.registerTool({
+    name: 'comfy_presets', label: 'List ComfyUI workflow presets',
+    description: 'List project-local ComfyUI workflow presets and their named inputs. Pass a preset name and optional inputs to comfy_generate.',
+    parameters: Type.Object({}),
+    async execute(_id, _args, _signal, _update, ctx) {
+      requireEnabled(ctx.cwd);
+      return text(await listComfyPresets(ctx.cwd));
+    },
+  });
+  pi.registerTool({
     name: 'comfy_generate', label: 'Generate with ComfyUI', executionMode: 'sequential',
-    description: 'Submit one or more prepared API workflows through the VRAM manager. Waits for completion, downloads output to the project, and never cancels a host job when Pi waiting is interrupted. Continue from /comfy.',
-    promptGuidelines: ['Inspect node definitions and validate the workflow first.', 'Use exact installed model filenames and prepare inputs before generation.', 'Do not call ComfyUI or llama-server endpoints directly.'],
-    parameters: Type.Object({ path: Type.Optional(Type.String()), paths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 32 })) }),
+    description: 'Generate from a named project preset or one or more prepared API workflows through the VRAM manager. Waits for completion and downloads output to the project. Interrupting the wait leaves the host job running. Continue from /comfy.',
+    promptGuidelines: [
+      'Prefer a suitable preset from comfy_presets for routine generation. For custom workflows, inspect node definitions and validate the workflow first.',
+      'Use exact installed model filenames and prepare inputs before generation.',
+      'Request a preview when the user wants to see the image in chat or when you need to review it. Output files are saved either way.',
+      'Do not call ComfyUI or llama-server endpoints directly.',
+    ],
+    parameters: Type.Object({
+      path: Type.Optional(Type.String()),
+      paths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 32 })),
+      preset: Type.Optional(Type.String()),
+      inputs: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+      preview: Type.Optional(Type.Boolean({ description: 'Attach one supported project-local output image up to 1 MiB. Output files are saved either way.' })),
+    }),
     async execute(toolCallId, args, signal, onUpdate, ctx) {
       requireEnabled(ctx.cwd);
       const { manager, comfy } = await refreshAuth(ctx, ctx.cwd);
-      if (Boolean(args.path) === Boolean(args.paths)) throw new Error('Specify exactly one of path or paths');
+      const hasPath = args.path !== undefined;
+      const hasPaths = args.paths !== undefined;
+      const hasPreset = args.preset !== undefined;
+      if (Number(hasPath) + Number(hasPaths) + Number(hasPreset) !== 1) throw new Error('Specify exactly one of path, paths, or preset');
+      if (args.inputs !== undefined && !hasPreset) throw new Error('inputs can only be used with preset');
+      if (hasPath && (!args.path || !args.path.trim())) throw new Error('path must be a non-empty workflow path');
+      if (hasPaths && (!args.paths?.length || args.paths.length > 32)) throw new Error('paths must contain between 1 and 32 workflow paths');
+      if (hasPreset && (!args.preset || !args.preset.trim())) throw new Error('preset must be a non-empty name');
       const local = await manager.readLocalRun<LocalRun>();
       if (local) throw new Error(`前回の生成 ${local.id} が未解決です。/comfy メニューから待機・復旧を続けてください。`);
-      const paths = args.paths ?? [args.path!];
       const info = await comfy.objectInfo();
       const workflows: Workflow[] = [];
-      for (const path of paths) {
-        const workflow = await readProjectJson(ctx.cwd, path);
+      if (hasPreset) {
+        const workflow = await prepareComfyPreset(ctx.cwd, args.preset!, args.inputs ?? {});
         const checked = validateApiWorkflow(workflow, info);
-        if (!checked.valid) throw new Error(`${path}: ${JSON.stringify(checked.errors)}`);
+        if (!checked.valid) throw new Error(`preset ${args.preset}: ${JSON.stringify(checked.errors)}`);
         workflows.push(workflow as Workflow);
+      } else {
+        for (const path of args.paths ?? [args.path!]) {
+          let workflow: unknown;
+          try { workflow = await readProjectJson(ctx.cwd, path); }
+          catch (error) { throw new Error(`workflow ${path}: ${errorMessage(error)}`); }
+          const checked = validateApiWorkflow(workflow, info);
+          if (!checked.valid) throw new Error(`workflow ${path}: ${JSON.stringify(checked.errors)}`);
+          workflows.push(workflow as Workflow);
+        }
       }
       const id = createHash('sha256').update(`${ctx.cwd}\0${toolCallId}`).digest('hex');
       const record: LocalRun = { version: 1, id, startedAt: Date.now(), downloaded: {} };
@@ -164,7 +202,7 @@ export default function extension(pi: ExtensionAPI): void {
       if (busy(before)) throw new Error(`VRAM manager run ${before.id ?? ''} must finish before a new generation`);
       if (signal?.aborted) return { ...text({ state: 'cancelled', message: 'Generation was cancelled before submission.' }), terminate: true };
       await manager.saveLocalRun(record);
-      onUpdate?.(text({ id, state: 'starting', message: 'VRAM managerへ生成を依頼しました。完了までPiは待機します。' }));
+      emitProgress(onUpdate, { id, state: 'starting', message: 'VRAM managerへ生成を依頼しました。完了までPiは待機します。' });
       try {
         let accepted: RunState;
         let attempted = false;
@@ -188,7 +226,14 @@ export default function extension(pi: ExtensionAPI): void {
           }
         }
         if (accepted.id && accepted.id !== id) throw new Error('VRAM manager accepted a different run ID');
-        return await waitForRun(manager, comfy, record, accepted, signal, ctx);
+        return await waitForRun(manager, comfy, record, accepted, signal, {
+          abort: () => ctx.abort(),
+          hasUI: ctx.hasUI,
+          ui: ctx.ui,
+          onUpdate,
+          preview: args.preview ?? false,
+          cwd: ctx.cwd,
+        });
       } catch (error) {
         if (signal?.aborted) return interrupted(ctx, { id, state: 'running', phase: 'waiting', completed: [] });
         if (definitelyRejected(error)) {
@@ -390,15 +435,27 @@ function notifyRunResult(ctx: { ui: { notify(message: string, level?: string): v
 
 async function waitForRun(
   manager: ManagerClient, comfy: ComfyClient, local: LocalRun, initial: RunState, signal: AbortSignal | undefined,
-  ctx: { abort(): void; hasUI?: boolean; ui?: { setStatus?: (key: string, value: string | undefined) => void } },
+  ctx: RunWaitContext,
 ): Promise<ReturnType<typeof text>> {
   try { return await waitForRunImpl(manager, comfy, local, initial, signal, ctx); }
-  finally { if (ctx.hasUI) ctx.ui?.setStatus?.('comfy', undefined); }
+  finally { setWaitStatus(ctx, undefined); }
+}
+
+interface WaitStatusContext {
+  hasUI?: boolean;
+  ui?: { setStatus?: (key: string, value: string | undefined) => void };
+}
+
+interface RunWaitContext extends WaitStatusContext {
+  abort(): void;
+  onUpdate?: (result: ReturnType<typeof text>) => void;
+  preview?: boolean;
+  cwd?: string;
 }
 
 async function waitForRecovery(
   manager: ManagerClient, initial: RunState, signal: AbortSignal | undefined,
-  ctx: { hasUI?: boolean; ui?: { setStatus?: (key: string, value: string | undefined) => void } },
+  ctx: WaitStatusContext,
 ): Promise<RunState> {
   let state = initial;
   let retry = manager.config.timeouts.pollMs;
@@ -422,23 +479,36 @@ async function waitForRecovery(
       }
     }
     return state;
-  } finally { if (ctx.hasUI) ctx.ui?.setStatus?.('comfy', undefined); }
+  } finally { setWaitStatus(ctx, undefined); }
 }
 
 async function waitForRunImpl(
   manager: ManagerClient, comfy: ComfyClient, local: LocalRun, initial: RunState, signal: AbortSignal | undefined,
-  ctx: { abort(): void; hasUI?: boolean; ui?: { setStatus?: (key: string, value: string | undefined) => void } },
+  ctx: RunWaitContext,
 ): Promise<ReturnType<typeof text>> {
   let state = initial;
   let retry = manager.config.timeouts.pollMs;
   const started = local.startedAt;
+  let announcedPhase = '';
+  const reportProgress = (next: RunState) => {
+    updateWaitStatus(ctx, next, started);
+    const key = `${next.state}:${next.phase ?? ''}`;
+    if (key === announcedPhase) return;
+    announcedPhase = key;
+    emitProgress(ctx.onUpdate, {
+      id: local.id,
+      state: next.state,
+      phase: next.phase,
+      message: `ComfyUI generation ${next.state}${next.phase ? ` · ${next.phase}` : ''}`,
+    });
+  };
   while (!TERMINAL.has(state.state)) {
     if (state.state === 'recovery_required') {
       ctx.abort();
       return { ...text(state), terminate: true };
     }
     if (signal?.aborted) return interrupted(ctx, state);
-    updateWaitStatus(ctx, state, started);
+    reportProgress(state);
     await delay(manager.config.timeouts.pollMs, signal);
     if (signal?.aborted) return interrupted(ctx, state);
     try {
@@ -450,7 +520,7 @@ async function waitForRunImpl(
         ctx.abort();
         return { ...text({ id: local.id, state: 'recovery_required', error: errorMessage(error) }), terminate: true };
       }
-      updateWaitStatus(ctx, { id: local.id, state: 'running', phase: 'manager_unavailable' }, started);
+      reportProgress({ id: local.id, state: 'running', phase: 'manager_unavailable' });
       await delay(retry, signal);
       retry = Math.min(15_000, Math.max(retry * 2, manager.config.timeouts.pollMs));
     }
@@ -475,7 +545,21 @@ async function waitForRunImpl(
       completed.push({ promptId: result.promptId, outputs });
     }
     await manager.clearLocalRun();
-    return text({ ...state, completed });
+    const details = { ...state, completed, ...(ctx.preview ? { previewIncluded: false } : {}) };
+    const response = text(details);
+    if (ctx.preview && ctx.cwd) {
+      for (const item of completed) {
+        for (const output of item.outputs) {
+          if (typeof output.path !== 'string') continue;
+          const preview = await readProjectImagePreview(ctx.cwd, output.path);
+          if (!preview) continue;
+          const withPreview = text({ ...details, previewIncluded: true });
+          withPreview.content.push({ type: 'image', data: preview.data, mimeType: preview.mimeType });
+          return withPreview;
+        }
+      }
+    }
+    return response;
   } catch (error) {
     if (signal?.aborted) return interrupted(ctx, state);
     updateWaitStatus(ctx, { ...state, phase: 'download_retry' }, started);
@@ -488,11 +572,18 @@ function interrupted(ctx: { abort(): void; hasUI?: boolean; ui?: { setStatus?: (
   ctx.abort();
   return { ...text({ ...state, state: 'recovery_required', phase: 'waiting_on_host', message: 'Piの待機を中断しました。ホスト生成は継続中です。/comfy メニューから再開できます。' }), terminate: true };
 }
-function updateWaitStatus(ctx: { hasUI?: boolean; ui?: { setStatus?: (key: string, text: string | undefined) => void } }, state: RunState, started: number): void {
-  if (!ctx.hasUI) return;
+function emitProgress(onUpdate: RunWaitContext['onUpdate'], value: unknown): void {
+  try { onUpdate?.(text(value)); }
+  catch { /* Progress rendering must not affect the host job. */ }
+}
+function setWaitStatus(ctx: WaitStatusContext, value: string | undefined): void {
+  try { if (ctx.hasUI) ctx.ui?.setStatus?.('comfy', value); }
+  catch { /* The UI may close before the host job finishes. */ }
+}
+function updateWaitStatus(ctx: WaitStatusContext, state: RunState, started: number): void {
   const elapsed = Math.floor((Date.now() - started) / 60_000);
   const phase = state.phase ? ` · ${state.phase}` : '';
-  ctx.ui?.setStatus?.('comfy', `生成待機 ${elapsed}分${phase}`);
+  setWaitStatus(ctx, `生成待機 ${elapsed}分${phase}`);
 }
 function busy(state: RunState): boolean { return state.state === 'running' || state.state === 'recovery_required'; }
 function retryable(error: unknown): boolean {

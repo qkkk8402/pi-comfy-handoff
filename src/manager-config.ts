@@ -32,6 +32,10 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
   if (minFreeMiB !== undefined && (typeof minFreeMiB !== 'number' || !Number.isSafeInteger(minFreeMiB) || minFreeMiB < 0)) {
     throw new Error('minFreeMiB must be a nonnegative integer');
   }
+  const generationMinFreeMiB = raw.generationMinFreeMiB;
+  if (generationMinFreeMiB !== undefined && (typeof generationMinFreeMiB !== 'number' || !Number.isSafeInteger(generationMinFreeMiB) || generationMinFreeMiB < 0)) {
+    throw new Error('generationMinFreeMiB must be a nonnegative integer');
+  }
   const listenHost = raw.listenHost ?? '127.0.0.1';
   if (typeof listenHost !== 'string' || !listenHost.trim()) throw new Error('listenHost must be a hostname or IP address');
   const tokenEnv = raw.tokenEnv ?? 'COMFY_MANAGER_TOKEN';
@@ -53,6 +57,7 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
     stateDir: resolve(cwd, typeof raw.stateDir === 'string' ? raw.stateDir : './.pi-comfy-manager'),
     gpu: gpu as string | undefined,
     minFreeMiB,
+    generationMinFreeMiB,
     comfyApiKey: env[typeof raw.comfyApiKeyEnv === 'string' ? raw.comfyApiKeyEnv : 'COMFYUI_API_KEY'],
     llamaApiKey: env[typeof raw.llamaApiKeyEnv === 'string' ? raw.llamaApiKeyEnv : 'LLAMA_API_KEY'],
     token,
@@ -94,6 +99,7 @@ const cliOptions: Record<string, { key: string; type: 'string' | 'number' }> = {
   '--state-dir': { key: 'stateDir', type: 'string' },
   '--gpu': { key: 'gpu', type: 'string' },
   '--min-free-mib': { key: 'minFreeMiB', type: 'number' },
+  '--generation-min-free-mib': { key: 'generationMinFreeMiB', type: 'number' },
   '--request-ms': { key: 'requestMs', type: 'number' },
   '--model-ms': { key: 'modelMs', type: 'number' },
   '--settle-ms': { key: 'settleMs', type: 'number' },

@@ -55,15 +55,16 @@ test('manager gates new inference and drains a disconnected response before unlo
     async cancel() {}, async free() { events.push('comfy-free'); },
   } as unknown as ComfyAdapter;
   const waitForRelease = deferred();
+  const releaseThresholds: Array<number | undefined> = [];
   const logLines: string[] = [];
   const manager = createManager({
-    ...parseManagerConfig({ comfyuiUrl: comfyUrl, llamaServerUrl: llamaUrl, stateDir: join(cwd, '.state'), logLevel: 'debug', timeouts: { requestMs: 2_000, modelMs: 2_000, generationMs: 0, settleMs: 100, pollMs: 5 } }),
+    ...parseManagerConfig({ comfyuiUrl: comfyUrl, llamaServerUrl: llamaUrl, stateDir: join(cwd, '.state'), logLevel: 'debug', minFreeMiB: 1000, generationMinFreeMiB: 9000, timeouts: { requestMs: 2_000, modelMs: 2_000, generationMs: 0, settleMs: 100, pollMs: 5 } }),
     comfyApiKey: 'comfy-key-secret', llamaApiKey: 'llama-key-secret',
     listenPort: 0,
   }, {
     comfy: fakeComfy as any,
     logSink: line => logLines.push(line),
-    vram: { async read() { return { source: 'amdgpu' as const, device: 'card1', totalMiB: 24560, usedMiB: 1024, freeMiB: 23536 }; }, async waitForRelease() { events.push('vram-stable'); waitForRelease.resolve(); return { source: 'amdgpu' as const, device: 'card1', totalMiB: 24560, usedMiB: 1024, freeMiB: 23536 }; } },
+    vram: { async read() { return { source: 'amdgpu' as const, device: 'card1', totalMiB: 24560, usedMiB: 1024, freeMiB: 23536 }; }, async waitForRelease(minFreeMiB?: number) { releaseThresholds.push(minFreeMiB); events.push('vram-stable'); waitForRelease.resolve(); return { source: 'amdgpu' as const, device: 'card1', totalMiB: 24560, usedMiB: 1024, freeMiB: 23536 }; } },
   });
   try {
     await manager.start();
@@ -116,6 +117,7 @@ test('manager gates new inference and drains a disconnected response before unlo
       await new Promise(resolve => setTimeout(resolve, 5));
     }
     assert.equal(completed, true, 'generation and LLM restoration should finish');
+    assert.deepEqual(releaseThresholds, [9000, 1000]);
     assert.equal(model, 'loaded');
     const capturedLogs = logLines.join('\n');
     assert.ok(logLines.some(line => line.includes('generation accepted run=stable-job-id workflows=1')));
@@ -517,6 +519,103 @@ test('a rejected preflight can be retried with the same job ID after loading the
     assert.equal(status.state, 'complete');
   } finally {
     await manager.close(); await close(llamaServer); await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('unreadable generation journal keeps inference closed but allows explicit recovery after repair', async () => {
+  await mkdir('work', { recursive: true });
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'manager-journal-recovery-'));
+  let submissions = 0;
+  const journalPath = join(cwd, 'runner-state.json');
+  let corruptNextCatalog = false;
+  const upstream = createServer(async (req, res) => {
+    const path = new URL(req.url ?? '/', 'http://upstream').pathname;
+    res.setHeader('content-type', 'application/json');
+    if (path === '/props') { res.end('{"models_autoload":false}'); return; }
+    if (path === '/models') {
+      if (corruptNextCatalog) {
+        corruptNextCatalog = false;
+        await writeFile(journalPath, '{ malformed during catalog failure');
+        res.statusCode = 500; res.end('{"error":"catalog failed"}'); return;
+      }
+      res.end('{"data":[{"id":"fixture-model","status":{"value":"loaded"}}]}'); return;
+    }
+    if (path === '/v1/chat/completions') { res.end('{"choices":[]}'); return; }
+    res.statusCode = 404; res.end('{}');
+  });
+  const llamaUrl = await listen(upstream);
+  const config = parseManagerConfig({ comfyuiUrl: 'http://127.0.0.1:8188', llamaServerUrl: llamaUrl, stateDir: cwd, timeouts: { requestMs: 2_000, modelMs: 2_000, generationMs: 0, settleMs: 100, pollMs: 5 } });
+  const fakeComfy = {
+    async queue(): Promise<QueueState> { return { running: [], pending: [] }; },
+    async submit() { submissions++; return 'unexpected-prompt'; },
+    async wait() { return { promptId: 'unexpected-prompt', outputs: [] }; },
+    async cancel() {}, async free() {},
+  } as unknown as ComfyAdapter;
+  const manager = createManager({ ...config, listenPort: 0 }, {
+    comfy: fakeComfy as any,
+    vram: { async read() { return { source: 'amdgpu' as const, device: 'card1', totalMiB: 1000, usedMiB: 100, freeMiB: 900 }; }, async waitForRelease() { return { source: 'amdgpu' as const, device: 'card1', totalMiB: 1000, usedMiB: 100, freeMiB: 900 }; } },
+  });
+  try {
+    await manager.start();
+    const address = manager.server.address(); assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    await writeFile(journalPath, '{ malformed journal');
+
+    const generate = await fetch(`${base}/generate`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'blocked-job', modelId: 'fixture-model', workflows: [{ '1': { class_type: 'SaveImage', inputs: {} } }] }),
+    });
+    assert.equal(generate.status, 502);
+    const inference = await fetch(`${base}/llama/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(inference.status, 503, 'unknown journal state must keep inference paused');
+    assert.equal(submissions, 0);
+
+    await writeFile(journalPath, JSON.stringify({
+      version: 1, id: 'repaired-run', phase: 'recovery_required', state: 'recovery_required', model: 'fixture-model', completed: [], updatedAt: Date.now(),
+      comfyuiUrl: config.comfyuiUrl, llamaServerUrl: config.llamaServerUrl,
+      snapshot: [{ name: 'fixture-model', status: 'loaded' }], workflows: [], index: 0,
+    }));
+    const recovery = await fetch(`${base}/recover`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(recovery.status, 202, 'repairing the journal should make the explicit recovery route available');
+    let complete = false;
+    for (let i = 0; i < 100; i++) {
+      const state = await (await fetch(`${base}/status`)).json() as any;
+      if (state.state === 'complete') { assert.equal(state.managerPhase, 'llm_ready'); complete = true; break; }
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(complete, true);
+    assert.equal(submissions, 0, 'recovery must not submit the rejected generation');
+
+    // A second failure occurs after the route's status preflight: the runner
+    // sees an upstream catalog error while the upstream makes its journal unreadable.
+    corruptNextCatalog = true;
+    const taskFailure = await fetch(`${base}/generate`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ id: 'catalog-failure-job', modelId: 'fixture-model', workflows: [{ '1': { class_type: 'SaveImage', inputs: {} } }] }),
+    });
+    assert.equal(taskFailure.status, 409);
+    assert.match((await taskFailure.json() as any).error.message, /Generation preflight failed at llama model catalog/);
+    const inferenceAfterTaskFailure = await fetch(`${base}/llama/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(inferenceAfterTaskFailure.status, 503, 'task failure with unknown journal state must still fail closed');
+    assert.equal(submissions, 0);
+
+    await writeFile(journalPath, JSON.stringify({
+      version: 1, id: 'repaired-after-task', phase: 'recovery_required', state: 'recovery_required', model: 'fixture-model', completed: [], updatedAt: Date.now(),
+      comfyuiUrl: config.comfyuiUrl, llamaServerUrl: config.llamaServerUrl,
+      snapshot: [{ name: 'fixture-model', status: 'loaded' }], workflows: [], index: 0,
+    }));
+    const secondRecovery = await fetch(`${base}/recover`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+    assert.equal(secondRecovery.status, 202, 'runner task failure must not leave a stale generation reservation');
+    complete = false;
+    for (let i = 0; i < 100; i++) {
+      const state = await (await fetch(`${base}/status`)).json() as any;
+      if (state.state === 'complete') { assert.equal(state.managerPhase, 'llm_ready'); complete = true; break; }
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(complete, true);
+    assert.equal(submissions, 0, 'explicit recovery must not submit either rejected request');
+  } finally {
+    await manager.close(); await close(upstream); await rm(cwd, { recursive: true, force: true });
   }
 });
 

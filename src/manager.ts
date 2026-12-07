@@ -420,7 +420,16 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         let acceptedOnce = false;
         const acceptOnce = (state: RunState) => { if (!acceptedOnce) { acceptedOnce = true; accept(state); } };
         const accepted = new Promise<RunState>((resolve, rejectPromise) => { accept = resolve; reject = rejectPromise; });
-        const current = await runner.status();
+        let current: Awaited<ReturnType<typeof runner.status>>;
+        try { current = await runner.status(); }
+        catch (error) {
+          // The journal may be unreadable or malformed. Keep inference closed,
+          // but release this in-memory reservation so /recover can be retried
+          // after the operator repairs the journal.
+          acceptingInference = false;
+          transition = undefined;
+          throw error;
+        }
         if (current.state === 'running' || current.state === 'recovery_required') {
           transition = undefined; sendError(res, 409, 'An unfinished job must be recovered first'); return;
         }
@@ -460,8 +469,16 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         void task.then(async state => { acceptOnce(state); await updateGate(state); }).catch(async error => {
           logger.log('error', `generation failed run=${body.id}: ${safeError(error)}`);
           if (!acceptedOnce && job?.id === body.id) job = undefined;
-          const state = await runner.status().catch(() => undefined);
-          await updateGate(state as RunState | undefined).catch(() => { acceptingInference = false; });
+          try {
+            await updateGate();
+          } catch (gateError) {
+            // A malformed or unreadable journal leaves the GPU state unknown.
+            // Keep inference closed, but release this reservation so recovery
+            // can be retried after the journal is repaired.
+            acceptingInference = false;
+            transition = undefined;
+            logger.log('error', `generation gate remains closed; runner journal could not be read: ${safeError(gateError)}`);
+          }
           if (!acceptedOnce) reject(new HttpError(409, error instanceof Error ? error.message : String(error)));
         });
         const state = await accepted;
@@ -631,7 +648,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
 async function run(): Promise<void> {
   const options = parseManagerArgs(process.argv.slice(2));
   if (options.help) {
-    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llama-url URL           llama-server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
+    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llama-url URL           llama-server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
   }
   const config = loadManagerConfig(options.configFile, process.cwd(), options.overrides);
   const vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });

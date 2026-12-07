@@ -53,6 +53,17 @@ export class ComfyCancelError extends Error {
   }
 }
 
+class ComfyConnectionError extends Error {}
+
+function retryableJobRead(error: unknown): boolean {
+  if (error instanceof ComfyConnectionError) return true;
+  if (error instanceof ComfyHttpError) return error.status === 408 || error.status === 429 || error.status >= 500;
+  // Undici reports a disconnected response body as a TypeError with a socket cause.
+  if (!(error instanceof TypeError)) return false;
+  const code = (error.cause as NodeJS.ErrnoException | undefined)?.code;
+  return code === "UND_ERR_SOCKET" || code === "ECONNRESET" || code === "EPIPE";
+}
+
 export interface DownloadedOutput {
   nodeId: string;
   filename: string;
@@ -166,7 +177,7 @@ export class ComfyClient implements ComfyAdapter {
 
   private async fetchResponse(path: string, init: RequestInit = {}, timeoutMs = this.options.requestMs): Promise<Response> {
     const controller = new AbortController();
-    const timer = timeoutMs === 0 ? undefined : setTimeout(() => controller.abort(new Error(`ComfyUI request timed out: ${path}`)), timeoutMs);
+    const timer = timeoutMs === 0 ? undefined : setTimeout(() => controller.abort(new ComfyConnectionError(`ComfyUI request timed out: ${path}`)), timeoutMs);
     const signal = init.signal;
     const onAbort = () => controller.abort(signal?.reason);
     if (signal?.aborted) onAbort();
@@ -187,7 +198,7 @@ export class ComfyClient implements ComfyAdapter {
       const detail = error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
       const code = (error as Error & { cause?: NodeJS.ErrnoException })?.cause?.code;
       const target = new URL(this.endpoint(path));
-      throw new Error(`Cannot reach ComfyUI at ${target.origin}${target.pathname}${code ? ` (${code})` : ''}: ${detail}. Check that the VRAM manager and ComfyUI are running and their URLs, ports, and network are correct.`);
+      throw new ComfyConnectionError(`Cannot reach ComfyUI at ${target.origin}${target.pathname}${code ? ` (${code})` : ''}: ${detail}. Check that the VRAM manager and ComfyUI are running and their URLs, ports, and network are correct.`, { cause: error });
     }
   }
 
@@ -284,8 +295,8 @@ export class ComfyClient implements ComfyAdapter {
     } finally { this.finishResponse(response); }
   }
 
-  async queue(): Promise<QueueState> {
-    const value = await this.json("/queue");
+  async queue(signal?: AbortSignal): Promise<QueueState> {
+    const value = await this.json("/queue", { signal });
     if (!isRecord(value)) throw new Error("ComfyUI /queue response must be an object");
     if (!Array.isArray(value.queue_running) || !Array.isArray(value.queue_pending)) {
       throw new Error("ComfyUI /queue response is missing queue_running or queue_pending arrays");
@@ -293,12 +304,26 @@ export class ComfyClient implements ComfyAdapter {
     return { running: queueIds(value.queue_running, "queue_running"), pending: queueIds(value.queue_pending, "queue_pending") };
   }
 
-  async history(promptId: string): Promise<HistoryEntry | undefined> {
+  async history(promptId: string, signal?: AbortSignal): Promise<HistoryEntry | undefined> {
     validId(promptId, "prompt ID");
-    const value = await this.json(`/history/${encodeURIComponent(promptId)}`);
+    const value = await this.json(`/history/${encodeURIComponent(promptId)}`, { signal });
     if (!isRecord(value)) throw new Error("ComfyUI history response must be an object");
     const entry = value[promptId];
     return isRecord(entry) ? entry as HistoryEntry : undefined;
+  }
+
+  private async readJobStatus<T>(promptId: string, read: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    try {
+      try { return await read(); }
+      catch (error) {
+        if (signal?.aborted || !retryableJobRead(error)) throw error;
+        await delay(Math.min(this.options.pollMs, 250), signal);
+        return await read();
+      }
+    } catch (error) {
+      if (error instanceof OutcomeUnknown) throw error;
+      throw new OutcomeUnknown(`Could not confirm ComfyUI job ${promptId}: ${String(error)}`);
+    }
   }
 
   async submit(workflowValue: Workflow, jobId: string): Promise<string> {
@@ -351,12 +376,7 @@ export class ComfyClient implements ComfyAdapter {
     let absentSince: number | undefined;
     while (this.options.generationMs === 0 || Date.now() - started < this.options.generationMs) {
       if (signal?.aborted) throw new OutcomeUnknown(`Waiting for ${promptId} stopped while its ComfyUI state may still be active`);
-      let entry: HistoryEntry | undefined;
-      try { entry = await this.history(promptId); }
-      catch (error) {
-        if (error instanceof ComfyJobError || error instanceof OutcomeUnknown) throw error;
-        throw new OutcomeUnknown(`Could not confirm ComfyUI job ${promptId}: ${String(error)}`);
-      }
+      const entry = await this.readJobStatus(promptId, () => this.history(promptId, signal), signal);
       if (entry) {
         const status = isRecord(entry.status) ? entry.status : {};
         const statusText = typeof status.status_str === "string" ? status.status_str.toLowerCase() : "";
@@ -375,9 +395,7 @@ export class ComfyClient implements ComfyAdapter {
         absentSince = undefined;
         onProgress?.({ promptId, state: "running", elapsedMs: Date.now() - started });
       } else {
-        let queue: QueueState;
-        try { queue = await this.queue(); }
-        catch (error) { throw new OutcomeUnknown(`Could not confirm ComfyUI job ${promptId}: ${String(error)}`); }
+        const queue = await this.readJobStatus(promptId, () => this.queue(signal), signal);
         if (queue.running.includes(promptId) || queue.pending.includes(promptId)) {
           absentSince = undefined;
           onProgress?.({ promptId, state: queue.running.includes(promptId) ? "running" : "pending", elapsedMs: Date.now() - started });

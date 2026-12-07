@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import extension from '../src/extension.js';
 
-const comfyTools = ['comfy_upload', 'comfy_inspect', 'comfy_workflow', 'comfy_server_workflow', 'comfy_validate', 'comfy_generate'];
+const comfyTools = ['comfy_upload', 'comfy_inspect', 'comfy_workflow', 'comfy_server_workflow', 'comfy_validate', 'comfy_presets', 'comfy_generate'];
 
 function harness(initial: string[] = [...comfyTools, 'read', 'bash']) {
   const tools = new Map<string, any>();
@@ -53,6 +53,7 @@ test('disabled tools are removed on startup and next turn, other tools stay acti
     for (const [name, args] of [
       ['comfy_upload', { path: 'x' }], ['comfy_inspect', {}], ['comfy_workflow', { action: 'inspect', path: 'x' }],
       ['comfy_server_workflow', { action: 'list' }], ['comfy_validate', { path: 'x' }], ['comfy_generate', { path: 'x' }],
+      ['comfy_presets', {}],
     ] as const) {
       await assert.rejects(h.tools.get(name).execute('id', args, undefined, undefined, ctx), /disabled/);
     }

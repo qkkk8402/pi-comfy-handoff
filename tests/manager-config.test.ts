@@ -12,6 +12,7 @@ test('manager defaults to loopback and disables unbounded LLM autoload behavior'
   assert.equal(config.llamaServerUrl, 'http://127.0.0.1:8080');
   assert.equal(config.stateDir, '/host/.pi-comfy-manager');
   assert.equal(config.logLevel, 'info');
+  assert.equal(config.generationMinFreeMiB, undefined);
   assert.equal(parseManagerConfig({ logLevel: 'debug' }).logLevel, 'debug');
   assert.throws(() => parseManagerConfig({ logLevel: 'trace' }), /logLevel/);
   assert.throws(() => parseManagerConfig({ logLevel: ['info'] }), /logLevel/);
@@ -21,6 +22,9 @@ test('manager defaults to loopback and disables unbounded LLM autoload behavior'
 test('manager config validates endpoints, VRAM and optional remote bind authentication', () => {
   assert.throws(() => parseManagerConfig({ comfyuiUrl: 'file:///bad' }), /HTTP/);
   assert.throws(() => parseManagerConfig({ minFreeMiB: -1 }), /minFreeMiB/);
+  assert.throws(() => parseManagerConfig({ generationMinFreeMiB: -1 }), /generationMinFreeMiB/);
+  assert.throws(() => parseManagerConfig({ generationMinFreeMiB: 1.5 }), /generationMinFreeMiB/);
+  assert.equal(parseManagerConfig({ generationMinFreeMiB: 0 }).generationMinFreeMiB, 0);
   assert.equal(parseManagerConfig({ listenHost: '0.0.0.0' }).token, undefined);
   assert.throws(() => parseManagerConfig({ listenHost: '0.0.0.0' }, '/', { COMFY_MANAGER_TOKEN: 'short' }), /16 characters/);
   assert.equal(parseManagerConfig({ listenHost: '0.0.0.0' }, '/', { COMFY_MANAGER_TOKEN: '' }).token, undefined);
@@ -34,12 +38,13 @@ test('manager CLI options override JSON while preserving unoverridden values', (
   const dir = mkdtempSync(join(workDir, 'pi-manager-'));
   try {
     const file = join(dir, 'manager.json');
-    writeFileSync(file, JSON.stringify({ listenHost: '0.0.0.0', listenPort: 9000, minFreeMiB: 300, timeouts: { requestMs: 5000, modelMs: 6000 } }));
-    const args = parseManagerArgs(['--config', file, '--host', '127.0.0.1', '--port', '8091', '--poll-ms', '250', '--log-level', 'debug']);
+    writeFileSync(file, JSON.stringify({ listenHost: '0.0.0.0', listenPort: 9000, minFreeMiB: 300, generationMinFreeMiB: 9000, timeouts: { requestMs: 5000, modelMs: 6000 } }));
+    const args = parseManagerArgs(['--config', file, '--host', '127.0.0.1', '--port', '8091', '--poll-ms', '250', '--generation-min-free-mib', '12000', '--log-level', 'debug']);
     const config = loadManagerConfig(args.configFile, dir, args.overrides);
     assert.equal(config.listenHost, '127.0.0.1');
     assert.equal(config.listenPort, 8091);
     assert.equal(config.minFreeMiB, 300);
+    assert.equal(config.generationMinFreeMiB, 12000);
     assert.equal(config.timeouts.requestMs, 5000);
     assert.equal(config.timeouts.modelMs, 6000);
     assert.equal(config.timeouts.pollMs, 250);
@@ -49,6 +54,7 @@ test('manager CLI options override JSON while preserving unoverridden values', (
 
 test('manager CLI parser reports missing, unknown and invalid options', () => {
   assert.throws(() => parseManagerArgs(['--port']), /--port requires a value/);
+  assert.throws(() => parseManagerArgs(['--generation-min-free-mib', '-1']), /nonnegative integer/);
   assert.throws(() => parseManagerArgs(['--wat']), /Unknown argument/);
   assert.throws(() => parseManagerArgs(['constructor', 'value']), /Unknown argument/);
   assert.throws(() => parseManagerArgs(['--port', 'abc']), /nonnegative integer/);

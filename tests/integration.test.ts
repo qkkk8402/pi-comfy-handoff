@@ -97,6 +97,65 @@ test('Pi uploads, validates, submits once, waits beyond one request timeout and 
   } finally { await close(server); await rm(cwd, { recursive: true, force: true }); }
 });
 
+test('preset generation applies named overrides and returns one safe bounded image preview with phase updates', async () => {
+  await mkdir('work', { recursive: true });
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'preset-preview-integration-'));
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+  let run: any = { state: 'idle', phase: 'idle' };
+  let submits = 0;
+  let polls = 0;
+  let submittedWorkflow: unknown;
+  const server = createServer((req, res) => { void (async () => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url === '/comfy/object_info') {
+      res.end(JSON.stringify({ Fixture: { input: { required: { prompt: ['STRING', {}] } }, output: ['IMAGE'], output_node: true } })); return;
+    }
+    if (req.url === '/status') {
+      polls++;
+      if (polls > 1) run = { id: run.id, state: 'complete', phase: 'complete', completed: [{ promptId: 'preset-prompt', outputs: [
+        { nodeId: '7', filename: 'image.png', subfolder: '', type: 'output' },
+      ] }] };
+      res.end(JSON.stringify(run)); return;
+    }
+    if (req.url === '/generate' && req.method === 'POST') {
+      const body = await jsonBody(req); submits++; submittedWorkflow = body.workflows[0];
+      run = { id: body.id, state: 'running', phase: 'queueing', completed: [] };
+      res.writeHead(202); res.end(JSON.stringify(run)); return;
+    }
+    if (req.url?.startsWith('/comfy/view?')) { res.setHeader('content-type', 'image/png'); res.end(png); return; }
+    res.statusCode = 404; res.end('{}');
+  })().catch(error => { res.statusCode = 500; res.end(JSON.stringify({ error: String(error) })); }); });
+  try {
+    const managerUrl = await listen(server);
+    await mkdir(join(cwd, '.pi'), { recursive: true });
+    await writeFile(join(cwd, '.pi/comfyui.json'), JSON.stringify({ managerUrl, outputDir: 'outputs', timeouts: { requestMs: 1000, pollMs: 1 } }));
+    await writeFile(join(cwd, '.pi/comfy-presets.json'), JSON.stringify({ version: 1, presets: {
+      portrait: { workflow: 'portrait.json', description: 'Portrait', inputs: { prompt: { nodeId: '1', input: 'prompt', type: 'string', required: true } } },
+    } }));
+    await writeFile(join(cwd, 'portrait.json'), JSON.stringify({ '1': { class_type: 'Fixture', inputs: { prompt: 'base' } } }));
+    const { tools } = register();
+    const updates: Array<{ state?: string; phase?: string }> = [];
+    const ctx = { cwd, hasUI: true, model: { id: 'fixture-model' }, abort() {}, ui: { setStatus() { throw new Error('display disconnected'); } } };
+    const presets = await tools.get('comfy_presets').execute('presets', {}, undefined, undefined, ctx);
+    assert.equal(presets.details[0].name, 'portrait');
+    await assert.rejects(tools.get('comfy_generate').execute('bad-combo', { path: 'portrait.json', preset: 'portrait' }, undefined, undefined, ctx), /exactly one/);
+    const result = await tools.get('comfy_generate').execute('preset-preview', { preset: 'portrait', inputs: { prompt: 'override' }, preview: true }, undefined,
+      (update: any) => {
+        updates.push(update.details);
+        if (update.details.state === 'starting') throw new Error('display disconnected');
+      }, ctx);
+    assert.equal(submits, 1);
+    assert.deepEqual(submittedWorkflow, { '1': { class_type: 'Fixture', inputs: { prompt: 'override' } } });
+    assert.equal(result.details.state, 'complete');
+    assert.equal(result.details.previewIncluded, true);
+    assert.equal(result.content.filter((item: any) => item.type === 'image').length, 1);
+    assert.deepEqual(Buffer.from(result.content.find((item: any) => item.type === 'image').data, 'base64'), png);
+    assert.deepEqual(await readFile(result.details.completed[0].outputs[0].path), png);
+    assert.ok(updates.some(update => update.phase === 'queueing'));
+    assert.equal(new Set(updates.map(update => `${update.state}:${update.phase}`)).size, updates.length);
+  } finally { await close(server); await rm(cwd, { recursive: true, force: true }); }
+});
+
 test('/comfy connection menu changes one manager URL, keeps other settings, and applies it immediately', async () => {
   await mkdir('work', { recursive: true });
   const cwd = await mkdtemp(join(process.cwd(), 'work', 'manager-setup-'));

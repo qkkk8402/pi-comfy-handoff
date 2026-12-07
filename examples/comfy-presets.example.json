@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "presets": {
+    "text-to-image": {
+      "description": "Generate one image from a prompt using an installed checkpoint.",
+      "workflow": "workflows/text-to-image.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "2", "input": "text", "type": "string", "required": true },
+        "checkpoint": { "nodeId": "1", "input": "ckpt_name", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "3", "input": "text", "type": "string" },
+        "width": { "nodeId": "4", "input": "width", "type": "integer" },
+        "height": { "nodeId": "4", "input": "height", "type": "integer" },
+        "seed": { "nodeId": "5", "input": "seed", "type": "integer" }
+      }
+    }
+  }
+}

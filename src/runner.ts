@@ -104,8 +104,8 @@ export class Runner {
         if (target.status === 'loaded') {
           journal.phase = 'unloading_llm'; await this.persist(journal);
           await this.adapters.llama.unload(target.name);
-          if (this.adapters.waitForVramRelease) await this.adapters.waitForVramRelease();
-          else if (this.adapters.comfy.waitForRelease) await this.adapters.comfy.waitForRelease();
+          if (this.adapters.waitForVramRelease) await this.adapters.waitForVramRelease(this.config.generationMinFreeMiB);
+          else if (this.adapters.comfy.waitForRelease) await this.adapters.comfy.waitForRelease(this.config.generationMinFreeMiB);
         }
         journal.phase = 'generating'; await this.persist(journal);
         for (let i = 0; i < workflows.length; i++) {
