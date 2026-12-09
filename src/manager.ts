@@ -152,6 +152,7 @@ function publicState<T extends RunState | { state: 'idle'; phase: 'idle' }>(stat
 
 export function createManager(config: ManagerConfig, dependencies: ManagerDependencies = {}): ManagerServer {
   const fetchImpl = dependencies.fetchImpl ?? fetch;
+  const strata = config.llmBackend === 'strata';
   const logger = new ManagerLogger(config.logLevel ?? 'info', dependencies.logSink);
   const timers = new Set<NodeJS.Timeout>();
   const redactClientError = (error: unknown): string => {
@@ -182,6 +183,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     outputDir: undefined, apiKey: config.comfyApiKey, dedicatedServer: true,
   }) as ComfyClient & ComfyAdapter;
   const llama = dependencies.llama ?? new LlamaRouterClient(config.llamaServerUrl, {
+    backend: config.llmBackend, fetchImpl,
     requestMs: config.timeouts.requestMs, modelMs: config.timeouts.modelMs, pollMs: config.timeouts.pollMs,
     apiKey: config.llamaApiKey,
     onDiagnostic: message => logger.log(/retry=1|recoveredAfter=|retryFailed=|failed elapsed=.*(?:code=|cause=)|timeout=.*cause=/.test(message) ? 'info' : 'debug', `llama ${redactClientError(message)}`),
@@ -282,7 +284,14 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       return;
     }
     inFlight++;
-    try { await forward(req, res, config.llamaServerUrl, path, true); }
+    try {
+      // An inference request can implicitly load Strata. Only explicit manager
+      // operations may load it, after checking ComfyUI and freeing its VRAM.
+      if (strata && !(await llama.listModels()).some(model => model.status === 'loaded')) {
+        sendError(res, 503, 'Strata model is not loaded. Connect it through /comfy first'); return;
+      }
+      await forward(req, res, config.llamaServerUrl, path, true);
+    }
     finally { endInference(); }
   };
 
@@ -559,17 +568,28 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         if (!record(body)) { sendError(res, 400, 'Expected a model name'); return; }
         await modelOperation(llamaPath.endsWith('/load') ? 'load' : 'unload', body.model, res); return;
       }
-      if (llamaPath === '/models' && req.method === 'GET' && modelOperationState && (
+      const catalogOperation = llamaPath === '/models' && modelOperationState && (
         ['accepted', 'running'].includes(modelOperationState.state) || (modelOperationState.state === 'failed' && modelOperationState.operation === 'load')
-      )) {
-        const operation = modelOperationState;
-        const upstream = await fetchImpl(withPrefix(config.llamaServerUrl, `${llamaPath}${url.search}`), { headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined, redirect: 'error' });
+      ) ? modelOperationState : undefined;
+      if (req.method === 'GET' && (catalogOperation || (strata && (llamaPath === '/models' || llamaPath === '/v1/models')))) {
+        const operation = catalogOperation;
+        const upstream = await fetchImpl(withPrefix(config.llamaServerUrl, `${llamaPath}${url.search}`), {
+          headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined,
+          redirect: 'error', signal: AbortSignal.timeout(config.timeouts.requestMs),
+        });
         const raw = await upstream.text();
         if (!upstream.ok) { res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' }); res.end(raw); return; }
         let payload: any;
         try { payload = JSON.parse(raw); } catch { throw new Error('llama-server returned invalid model catalog JSON'); }
         const rows = Array.isArray(payload) ? payload : Array.isArray(payload?.models) ? payload.models : payload?.data;
         if (!Array.isArray(rows)) throw new Error('llama-server returned no model catalog');
+        if (strata) {
+          const [model] = await llama.listModels();
+          if (!model) throw new Error('Strata did not report a model');
+          const entry = rows.find((row: any) => row?.id === model.name);
+          rows.splice(0, rows.length, { ...entry, id: model.name, name: model.name, status: { value: model.status } });
+        }
+        if (!operation) { sendJson(res, 200, payload); return; }
         if (modelOperationState !== operation) { sendJson(res, 200, payload); return; }
         const existing = rows.find((row: any) => (row?.name ?? row?.id) === operation.model);
         const status = operation.state === 'failed' ? 'unloaded' : operation.operation === 'load' ? 'loading' : 'unloading';
@@ -614,13 +634,17 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     async start() {
       logger.log('info', `manager starting listen=${config.listenHost}:${config.listenPort} llama=${safeEndpoint(config.llamaServerUrl)} comfyui=${safeEndpoint(config.comfyuiUrl)}`);
       if (!vram) vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });
-      const response = await fetchImpl(`${config.llamaServerUrl}/props`, {
-        headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined,
-        signal: AbortSignal.timeout(config.timeouts.requestMs),
-      });
-      const props = await readResponse(response);
-      if (dependencies.verifyAutoload !== false && (!record(props) || props.models_autoload !== false)) {
-        throw new Error('llama-server router must run with --no-models-autoload');
+      if (strata) {
+        await llama.verifyStrataLifecycle();
+      } else {
+        const response = await fetchImpl(`${config.llamaServerUrl}/props`, {
+          headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined,
+          signal: AbortSignal.timeout(config.timeouts.requestMs),
+        });
+        const props = await readResponse(response);
+        if (dependencies.verifyAutoload !== false && (!record(props) || props.models_autoload !== false)) {
+          throw new Error('llama-server router must run with --no-models-autoload');
+        }
       }
       const state = await runner.status();
       if (state.state === 'running') {
@@ -648,7 +672,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
 async function run(): Promise<void> {
   const options = parseManagerArgs(process.argv.slice(2));
   if (options.help) {
-    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llama-url URL           llama-server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
+    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llm-backend BACKEND    llama.cpp or strata (default llama.cpp)\n  --llama-url URL           LLM server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
   }
   const config = loadManagerConfig(options.configFile, process.cwd(), options.overrides);
   const vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });

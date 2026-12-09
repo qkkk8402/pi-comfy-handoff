@@ -1,6 +1,7 @@
 import type { LlamaAdapter, ModelState } from './types.js';
 
 export interface LlamaRouterOptions {
+  backend?: 'llama.cpp' | 'strata';
   requestMs?: number;
   modelMs?: number;
   pollMs?: number;
@@ -31,7 +32,7 @@ function causeCode(error: unknown): string | undefined {
   return undefined;
 }
 
-/** llama-server router API. Model operations wait for the exact terminal state. */
+/** LLM lifecycle API. Model operations wait for the exact terminal state. */
 export class LlamaRouterClient implements LlamaAdapter {
   private readonly baseUrl: string;
   private readonly requestMs: number;
@@ -40,9 +41,11 @@ export class LlamaRouterClient implements LlamaAdapter {
   private readonly fetchImpl: typeof fetch;
   private readonly headers: HeadersInit;
   private readonly apiKey?: string;
+  private readonly strata: boolean;
   private readonly onDiagnostic?: (message: string) => void;
 
   constructor(baseUrl: string, options: LlamaRouterOptions = {}) {
+    this.strata = options.backend === 'strata';
     const url = new URL(baseUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
       throw new TypeError('llama-server URL must be HTTP(S) without credentials, query, or fragment');
@@ -64,6 +67,13 @@ export class LlamaRouterClient implements LlamaAdapter {
   }
 
   async listModels(): Promise<ModelState[]> {
+    if (this.strata) {
+      const health = await this.request('/health');
+      if (health?.service !== 'strata' || typeof health.model !== 'string' || !health.model.trim() || typeof health.loaded !== 'boolean') {
+        throw new LlamaRouterError('Strata /health must report service, model and loaded state');
+      }
+      return [{ name: health.model, status: health.loaded ? 'loaded' : 'unloaded' }];
+    }
     const data = await this.request('/models');
     const records = Array.isArray(data) ? data : data.models ?? data.data;
     if (!Array.isArray(records)) throw new LlamaRouterError('GET /models returned no models array');
@@ -85,6 +95,14 @@ export class LlamaRouterClient implements LlamaAdapter {
         ...((nestedStatus && typeof nestedStatus === 'object' && typeof (nestedStatus as Record<string, unknown>).exit_code === 'number') ? { exitCode: (nestedStatus as Record<string, unknown>).exit_code as number } : {}),
       };
     });
+  }
+
+  async verifyStrataLifecycle(): Promise<void> {
+    const status = await this.request('/v1/status');
+    if (status?.service !== 'strata' || status.auto_load !== true) {
+      throw new LlamaRouterError('Strata must run with a restartable inference engine');
+    }
+    await this.listModels();
   }
 
   async load(name: string): Promise<void> {
@@ -116,7 +134,9 @@ export class LlamaRouterClient implements LlamaAdapter {
       if (model.status === 'unloaded') return;
       throw new LlamaRouterError(`model cannot be unloaded from state ${model.status}: ${name}`);
     }
-    await this.request(`/models/${operation}`, { method: 'POST', body: JSON.stringify({ model: name }) });
+    await this.request(this.strata ? `/v1/${operation}` : `/models/${operation}`, {
+      method: 'POST', body: JSON.stringify({ model: name }),
+    }, this.strata ? this.modelMs : this.requestMs);
     await this.waitFor(name, target);
   }
 
@@ -140,16 +160,17 @@ export class LlamaRouterClient implements LlamaAdapter {
     throw new LlamaRouterError(`timed out waiting for ${name} to reach ${target}; last state was ${lastState}`);
   }
 
-  private async request(path: string, init: RequestInit = {}): Promise<any> {
+  private async request(path: string, init: RequestInit = {}, timeoutMs = this.requestMs): Promise<any> {
     const method = init.method ?? 'GET';
     const startedAt = Date.now();
     const target = new URL(`${this.baseUrl}${path}`);
-    const deadline = startedAt + this.requestMs;
+    const backend = this.strata ? 'Strata' : 'llama-server';
+    const deadline = startedAt + timeoutMs;
     let retryCode: string | undefined;
     let attempt = 0;
     while (true) {
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new LlamaRouterError(`Request to llama-server at ${target.origin}${target.pathname} timed out after ${this.requestMs}ms`);
+      if (remaining <= 0) throw new LlamaRouterError(`Request to ${backend} at ${target.origin}${target.pathname} timed out after ${timeoutMs}ms`);
       const controller = new AbortController();
       let timedOut = false;
       const timer = setTimeout(() => { timedOut = true; controller.abort(new Error('request timeout')); }, remaining);
@@ -179,8 +200,8 @@ export class LlamaRouterClient implements LlamaAdapter {
         if (error instanceof LlamaRouterError) throw error;
         if (controller.signal.aborted || timedOut) {
           const code = causeCode(error);
-          this.diagnostic(`${method} ${path} timeout=${this.requestMs}ms elapsed=${Date.now() - startedAt}ms${code ? ` code=${code}` : ''} cause=${this.safeDetail(error)}`);
-          throw new LlamaRouterError(`Request to llama-server at ${target.origin}${target.pathname} timed out after ${this.requestMs}ms`, { cause: error });
+          this.diagnostic(`${method} ${path} timeout=${timeoutMs}ms elapsed=${Date.now() - startedAt}ms${code ? ` code=${code}` : ''} cause=${this.safeDetail(error)}`);
+          throw new LlamaRouterError(`Request to ${backend} at ${target.origin}${target.pathname} timed out after ${timeoutMs}ms`, { cause: error });
         }
         const code = causeCode(error);
         const detail = this.safeDetail(error);
@@ -193,7 +214,7 @@ export class LlamaRouterClient implements LlamaAdapter {
         }
         this.diagnostic(`${method} ${path} failed elapsed=${Date.now() - startedAt}ms${code ? ` code=${code}` : ''}${retryCode ? ` retryFailed=${retryCode}` : ''} cause=${detail}`);
         const prior = retryCode ? ` retryFailed=${retryCode}` : '';
-        throw new LlamaRouterError(`llama-server request failed${code ? ` code=${code}` : ''}${prior} cause=${detail} at ${target.origin}${target.pathname}`, { cause: error });
+        throw new LlamaRouterError(`${backend} request failed${code ? ` code=${code}` : ''}${prior} cause=${detail} at ${target.origin}${target.pathname}`, { cause: error });
       } finally {
         clearTimeout(timer);
       }

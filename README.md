@@ -1,10 +1,10 @@
 # pi-comfy-handoff
 
-Pi coding agentからComfyUIのワークフローを編集し、画像・動画を生成します。GPUホストの管理プロセスがllama-serverとComfyUIのモデル切替を担当します。Piは同じホストでも、別マシン・仮想OSでも実行できます。
+Pi coding agentからComfyUIのワークフローを編集し、画像・動画を生成します。GPUホストの管理プロセスが、LLM（llama-serverまたはStrata）とComfyUIのモデル切替を担当します。Piは同じホストでも、別マシン・仮想OSでも実行できます。
 
 ```text
 Pi ── 推論・生成要求 ──> VRAM管理プロセス
-                          ├─ llama-server
+                          ├─ llama-server / Strata
                           └─ ComfyUI
 ```
 
@@ -62,6 +62,16 @@ AMDではGPU指定に`"gpu": "card1"`、NVIDIAではインデックスやUUIDを
 `COMFY_MANAGER_TOKEN`を設定すると、管理プロセスへの接続にBearer認証を要求します。Piから接続する場合は、Piの`/login llama.cpp`に管理プロセス用のトークンをAPIキーとして入力してください。トークンを使わない場合はAPIキーを空欄にします。環境変数が未設定または空の場合は認証なしで接続できます。外部ネットワークに公開する場合は、認証トークンの設定やファイアウォールなどでアクセスを制限してください。別ホストから接続する場合のネットワーク準備は利用環境側で行います。
 
 llama-serverやComfyUI自身に認証を設定した場合、ホスト側の`LLAMA_API_KEY`・`COMFYUI_API_KEY`にそれぞれ設定します。
+
+### Strataを使う場合
+
+[Niko1221/Strata](https://github.com/Niko1221/Strata) の推論サーバーをモデル未ロードの状態で起動します。`terminal/serve/server.py` を直接起動する場合は `--lazy` を指定します。`strata launch` を使う場合は、モデル設定JSONまたは `run-defaults.json` に `"lazy_load": true` を設定します。[Strataの起動設定](https://github.com/Niko1221/Strata/blob/main/docs/TERMINAL_LAUNCH.md#defaults-for-every-launch)
+
+モデルの管理はマネージャーに任せ、Strata側の自動アンロードは無効にします（`idle_unload_s` は未設定または `0`）。同じGPUのVRAMを共有するため、推論はマネージャーを経由させます。マネージャーが扱うのは、Strataサーバーに設定したLLM 1つです。
+
+マネージャー側は `--llm-backend strata --llama-url http://127.0.0.1:8080` を指定します。JSON設定では `"llmBackend": "strata"` と `"llamaServerUrl": "http://127.0.0.1:8080"` を設定します。URLはStrataサーバーのルートです。StrataのAPIキーを使う場合は、マネージャーを起動する環境の `LLAMA_API_KEY` に設定します。
+
+pi-webでは、既存の `llama.cpp` プロバイダーのBase URLに `http://HOST:8090/llama/v1`、`/comfy` の接続先に `http://HOST:8090` を設定します。Strataが公開するモデルIDを選び、初回は `/comfy` →「LLMを接続（現在のモデル）」でロードします。以降は画像生成の前にモデルをアンロードし、生成後に再ロードします。pi-webからマネージャーへの認証には `COMFY_MANAGER_TOKEN` を使います。
 
 ## 管理プロセスのログ
 

@@ -27,6 +27,7 @@ export interface HostConfig {
   timeouts: { requestMs: number; modelMs: number; generationMs: number; settleMs: number; pollMs: number };
 }
 export interface ManagerConfig extends HostConfig {
+  llmBackend?: 'llama.cpp' | 'strata';
   listenHost: string;
   listenPort: number;
   gpu?: string;

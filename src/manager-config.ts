@@ -21,6 +21,8 @@ function endpoint(value: unknown, fallback: string, name: string): string {
 }
 
 export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.cwd(), env: NodeJS.ProcessEnv = process.env): ManagerConfig {
+  const llmBackend = raw.llmBackend === undefined ? 'llama.cpp' : raw.llmBackend;
+  if (llmBackend !== 'llama.cpp' && llmBackend !== 'strata') throw new Error('llmBackend must be llama.cpp or strata');
   const logLevel = raw.logLevel ?? 'info';
   if (typeof logLevel !== 'string' || !['silent', 'error', 'info', 'debug'].includes(logLevel)) throw new Error('logLevel must be silent, error, info, or debug');
   const timeouts = raw.timeouts;
@@ -45,6 +47,7 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
   const gpu = raw.gpu;
   if (gpu !== undefined && (typeof gpu !== 'string' || !gpu.trim())) throw new Error('gpu must be a device selector string');
   return {
+    llmBackend,
     listenHost,
     logLevel: logLevel as ManagerConfig['logLevel'],
     listenPort: (() => {
@@ -95,6 +98,7 @@ const cliOptions: Record<string, { key: string; type: 'string' | 'number' }> = {
   '--host': { key: 'listenHost', type: 'string' },
   '--port': { key: 'listenPort', type: 'number' },
   '--llama-url': { key: 'llamaServerUrl', type: 'string' },
+  '--llm-backend': { key: 'llmBackend', type: 'string' },
   '--comfy-url': { key: 'comfyuiUrl', type: 'string' },
   '--state-dir': { key: 'stateDir', type: 'string' },
   '--gpu': { key: 'gpu', type: 'string' },
