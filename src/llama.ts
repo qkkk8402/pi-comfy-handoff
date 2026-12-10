@@ -1,4 +1,5 @@
 import type { LlamaAdapter, ModelState } from './types.js';
+import { isStrataEngineDeathPayload } from './strata-recovery.js';
 
 export interface LlamaRouterOptions {
   backend?: 'llama.cpp' | 'strata';
@@ -12,6 +13,11 @@ export interface LlamaRouterOptions {
 
 export class LlamaRouterError extends Error {
   override name = 'LlamaRouterError';
+  readonly strataEngineDeath: boolean;
+  constructor(message: string, options?: { cause?: unknown; strataEngineDeath?: boolean }) {
+    super(message, options);
+    this.strataEngineDeath = options?.strataEngineDeath === true;
+  }
 }
 
 const retryableCodes = new Set(['UND_ERR_SOCKET', 'ECONNRESET', 'EPIPE']);
@@ -192,7 +198,8 @@ export class LlamaRouterClient implements LlamaAdapter {
           const message = typeof body?.error === 'string' ? body.error
             : typeof body?.error?.message === 'string' ? body.error.message
               : typeof body?.message === 'string' ? body.message : text || response.statusText;
-          throw new LlamaRouterError(`${path} failed (${response.status}): ${String(message)}`);
+          const strataEngineDeath = this.strata && path === '/v1/load' && response.status >= 500 && isStrataEngineDeathPayload(body);
+          throw new LlamaRouterError(`${path} failed (${response.status}): ${String(message)}`, { strataEngineDeath });
         }
         this.diagnostic(`${method} ${path} status=${response.status} elapsed=${Date.now() - startedAt}ms${retryCode ? ` recoveredAfter=${retryCode}` : ''}`);
         return body;

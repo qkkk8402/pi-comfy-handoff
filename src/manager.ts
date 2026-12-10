@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { timingSafeEqual } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
@@ -8,12 +8,24 @@ import { ComfyClient } from './comfy.js';
 import { loadManagerConfig, parseManagerArgs } from './manager-config.js';
 import { LlamaRouterClient } from './llama.js';
 import { Runner, type RunState } from './runner.js';
+import { createStrataEngineDeathObserver } from './strata-recovery.js';
 import { errorCode, ManagerLogger, safeEndpoint, type LogSink } from './logger.js';
 import { createVramMonitor, type VramMonitor } from './vram.js';
 import type { ComfyAdapter, LlamaAdapter, ManagerConfig, Workflow } from './types.js';
 
 const BODY_LIMIT = 10 * 1024 * 1024;
 const SAFE_HEADERS = ['accept-ranges', 'cache-control', 'content-disposition', 'content-length', 'content-range', 'content-type'];
+
+interface ModelOperation {
+  id: string;
+  operation: 'load' | 'unload' | 'connect' | 'recover';
+  model: string;
+  state: 'accepted' | 'running' | 'complete' | 'failed';
+  phase: string;
+  startedAt: number;
+  elapsedMs: number;
+  error?: string;
+}
 
 export interface ManagerDependencies {
   comfy?: ComfyClient & ComfyAdapter;
@@ -32,6 +44,7 @@ export interface ManagerServer {
 
 function sendJson(res: ServerResponse, status: number, value: unknown): void {
   if (res.destroyed || res.writableEnded) return;
+  if (res.headersSent) { res.destroy(); return; }
   const body = JSON.stringify(value);
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(body) });
   res.end(body);
@@ -78,12 +91,13 @@ function withPrefix(base: string, path: string): string {
   return upstream.toString();
 }
 
-async function pipeResponse(response: Response, res: ServerResponse, keepReading = false): Promise<void> {
+async function pipeResponse(response: Response, res: ServerResponse, keepReading = false, observer?: ReturnType<typeof createStrataEngineDeathObserver>): Promise<void> {
   res.writeHead(response.status, response.statusText, Object.fromEntries(
     SAFE_HEADERS.flatMap(name => { const value = response.headers.get(name); return value === null ? [] : [[name, value]]; }),
   ));
   if (!response.body) { res.end(); return; }
   for await (const chunk of response.body) {
+    observer?.write(chunk);
     if (res.destroyed || res.writableEnded) {
       if (!keepReading) return;
       continue;
@@ -94,6 +108,7 @@ async function pipeResponse(response: Response, res: ServerResponse, keepReading
       if (!keepReading || (error as NodeJS.ErrnoException).code !== 'ERR_STREAM_DESTROYED') throw error;
     }
   }
+  observer?.finish();
   if (!res.destroyed && !res.writableEnded) res.end();
 }
 
@@ -217,13 +232,30 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   let inFlight = 0;
   let transition: 'generation' | 'model' | undefined;
   const getTransition = (): 'generation' | 'model' | undefined => transition;
-  let modelOperationState: { operation: 'load' | 'unload'; model: string; state: 'accepted' | 'running' | 'complete' | 'failed'; phase: string; startedAt: number; elapsedMs: number; error?: string } | undefined;
+  let modelOperationState: ModelOperation | undefined;
+  let strataHandoff: { runId: string; model: string; attempted: boolean; needsReset: boolean } | undefined;
+  const recentConnections = new Map<string, { requestedModel?: string; operation: ModelOperation }>();
   let ready = false;
   let job: { id: string; modelId?: string; workflows: Workflow[]; accepted: Promise<RunState>; task: Promise<RunState> } | undefined;
   let drainResolver: (() => void) | undefined;
 
-  const waitForInference = async (): Promise<void> => {
-    while (inFlight > 0) await new Promise<void>(resolve => { drainResolver = resolve; });
+  const waitForInference = async (timeoutMs?: number): Promise<void> => {
+    const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
+    while (inFlight > 0) {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await new Promise<void>((resolve, reject) => {
+          drainResolver = resolve;
+          if (deadline !== undefined) timer = setTimeout(
+            () => reject(new Error('Timed out waiting for active inference to finish')),
+            Math.max(0, deadline - Date.now()),
+          );
+        });
+      } finally {
+        drainResolver = undefined;
+        if (timer) clearTimeout(timer);
+      }
+    }
   };
   const activeOperationDetail = (): string => transition === 'model' && modelOperationState
     ? `model "${modelOperationState.model}" phase=${modelOperationState.phase} elapsed=${Math.floor((Date.now() - modelOperationState.startedAt) / 1000)}s`
@@ -232,22 +264,28 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     inFlight--;
     if (inFlight === 0) { drainResolver?.(); drainResolver = undefined; }
   };
-  const stateWithMetrics = async (): Promise<unknown> => {
+  const trackStrataHandoff = (state: Awaited<ReturnType<Runner['status']>>): void => {
+    if (!strata || !acceptingInference || !('model' in state) || !state.model || strataHandoff?.runId === state.id) return;
+    strataHandoff = { runId: state.id, model: state.model, attempted: state.strataRecoveryAttempted === true, needsReset: false };
+  };
+  const stateWithMetrics = async (operationId?: string): Promise<unknown> => {
     const state = await runner.status();
     let sample: unknown = { source: 'comfyui', available: false };
     try { sample = await vram?.read() ?? sample; }
     catch (error) { sample = { source: 'host', error: error instanceof Error ? error.message : 'VRAM telemetry unavailable' }; }
-    const operation = modelOperationState ? { ...modelOperationState, elapsedMs: modelOperationState.state === 'complete' || modelOperationState.state === 'failed' ? modelOperationState.elapsedMs : Date.now() - modelOperationState.startedAt } : undefined;
+    const selected = operationId === undefined ? modelOperationState : recentConnections.get(operationId)?.operation;
+    const operation = selected ? { ...selected, elapsedMs: selected.state === 'complete' || selected.state === 'failed' ? selected.elapsedMs : Date.now() - selected.startedAt } : undefined;
     return { ...publicState(state), inferenceRequests: inFlight, vram: sample, managerPhase: transition ?? (acceptingInference ? 'llm_ready' : 'paused'), ...(operation ? { modelOperation: operation } : {}) };
   };
   const updateGate = async (state?: RunState): Promise<void> => {
     const current = state ?? await runner.status();
     const wasAccepting = acceptingInference;
     acceptingInference = ['complete', 'failed', 'cancelled', 'idle'].includes(current.state);
+    trackStrataHandoff(current);
     transition = undefined;
     if (wasAccepting !== acceptingInference) logger.log('info', `inference ${acceptingInference ? 'resumed' : 'paused'} run=${'id' in current ? current.id : 'none'} state=${current.state}`);
   };
-  const forward = async (req: IncomingMessage, res: ServerResponse, base: string, path: string, keepReading = false, rawBody?: string): Promise<void> => {
+  const forward = async (req: IncomingMessage, res: ServerResponse, base: string, path: string, keepReading = false, rawBody?: string, onEngineDeath?: () => void): Promise<void> => {
     const headers = new Headers();
     for (const name of ['accept', 'content-type', 'range']) {
       const value = req.headers[name];
@@ -275,22 +313,107 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       const code = (error as NodeJS.ErrnoException)?.code ?? cause?.code;
       throw new Error(`${req.method} ${endpoint.origin}${endpoint.pathname} request to upstream failed${code ? ` (${code})` : ''}: ${detail}`);
     }
-    await pipeResponse(response, res, keepReading);
+    await pipeResponse(response, res, keepReading, onEngineDeath && createStrataEngineDeathObserver(response, onEngineDeath));
+  };
+
+  const reserveModelConnection = (operation: 'connect' | 'recover', modelId?: string, id: string = randomUUID()): ModelOperation => {
+    transition = 'model';
+    acceptingInference = false;
+    const op: ModelOperation = modelOperationState = { id, operation, model: modelId ?? '', state: 'accepted', phase: 'preparing', startedAt: Date.now(), elapsedMs: 0 };
+    recentConnections.set(id, { operation: op, requestedModel: modelId });
+    if (recentConnections.size > 64) {
+      const oldest = recentConnections.keys().next().value;
+      if (oldest !== undefined) recentConnections.delete(oldest);
+    }
+    return op;
+  };
+
+  const runModelConnection = async (op: ModelOperation, modelId?: string, reset = false, recoveryRunId?: string): Promise<void> => {
+    const phase = (value: string) => {
+      op.phase = value;
+      logger.log('info', `model ${op.operation} id=${op.id} phase=${value} elapsed=${Math.floor((Date.now() - op.startedAt) / 1000)}s`);
+    };
+    op.state = 'running';
+    try {
+      const runState = await runner.status();
+      if (runState.state === 'running' || runState.state === 'recovery_required') throw new Error('Recover the active generation before connecting a model');
+      phase('waiting_for_inference');
+      await waitForInference(config.timeouts.modelMs);
+      if (!ready) throw new Error('Manager is shutting down');
+      phase('checking_model_catalog');
+      const models = await llama.listModels();
+      const target = runner.resolveTarget(models, modelId);
+      if (!target) throw new Error('No llama-server model is available');
+      if (models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
+      if (recoveryRunId) await runner.markStrataRecoveryAttempted(recoveryRunId);
+      op.model = target.name;
+      if (reset || target.status !== 'loaded') {
+        const queue = await comfy.queue();
+        if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
+        if (reset && target.status === 'loaded') {
+          phase('llama_unload');
+          await llama.unload(target.name);
+        }
+        phase('freeing_comfyui');
+        await comfy.free();
+        phase('waiting_for_vram');
+        await waitForVramRelease(reset ? config.minFreeMiB : undefined);
+      }
+      phase('llama_load');
+      await runner.connect(target.name);
+      if (strataHandoff?.model === target.name) strataHandoff.needsReset = false;
+      else strataHandoff = undefined;
+      op.state = 'complete';
+      acceptingInference = true;
+      phase('loaded');
+    } catch (error) {
+      op.state = 'failed';
+      op.error = redactClientError(error);
+      logger.log('error', `model ${op.operation} id=${op.id} failed: ${safeError(error)}`);
+      throw error;
+    } finally {
+      op.elapsedMs = Date.now() - op.startedAt;
+      transition = undefined;
+    }
+  };
+
+  const handleStrataEngineDeath = (handoff: NonNullable<typeof strataHandoff>): void => {
+    if (!ready || handoff !== strataHandoff || transition || runner.isBusy || !acceptingInference) return;
+    handoff.needsReset = true;
+    const op = reserveModelConnection('recover', handoff.model);
+    if (handoff.attempted) {
+      op.state = 'failed';
+      op.phase = 'retry_limit';
+      op.error = 'Strata stopped after the automatic recovery attempt. Reconnect the model through /comfy.';
+      transition = undefined;
+      logger.log('error', op.error);
+      return;
+    }
+    handoff.attempted = true;
+    void runModelConnection(op, handoff.model, true, handoff.runId).catch(() => undefined);
   };
 
   const proxyInference = async (req: IncomingMessage, res: ServerResponse, path: string): Promise<void> => {
     if (!ready || !acceptingInference || transition || !authMatches(req, config.token)) {
-      sendError(res, 503, `LLM inference is paused while GPU models are switching${transition ? ` (${activeOperationDetail()})` : ''}`);
+      sendError(res, 503, !transition && modelOperationState?.state === 'failed' && modelOperationState.operation === 'recover'
+        ? 'Strata automatic recovery failed. Reconnect the model through /comfy.'
+        : `LLM inference is paused while GPU models are switching${transition ? ` (${activeOperationDetail()})` : ''}`);
       return;
     }
+    let handoff = strataHandoff;
     inFlight++;
     try {
       // An inference request can implicitly load Strata. Only explicit manager
       // operations may load it, after checking ComfyUI and freeing its VRAM.
-      if (strata && !(await llama.listModels()).some(model => model.status === 'loaded')) {
-        sendError(res, 503, 'Strata model is not loaded. Connect it through /comfy first'); return;
+      if (strata) {
+        const [model] = await llama.listModels();
+        if (model?.status !== 'loaded') {
+          sendError(res, 503, 'Strata model is not loaded. Connect it through /comfy first'); return;
+        }
+        if (handoff && model.name !== handoff.model) handoff = undefined;
       }
-      await forward(req, res, config.llamaServerUrl, path, true);
+      const observedHandoff = handoff;
+      await forward(req, res, config.llamaServerUrl, path, true, undefined, observedHandoff && (() => handleStrataEngineDeath(observedHandoff)));
     }
     finally { endInference(); }
   };
@@ -300,7 +423,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     if (transition || runner.isBusy) { sendError(res, 409, `Cannot ${operation} llama.cpp model "${name}": ${activeOperationDetail()}`); return; }
     transition = 'model'; acceptingInference = false;
     const startedAt = Date.now();
-    const op: NonNullable<typeof modelOperationState> = modelOperationState = { operation, model: name, state: 'accepted', phase: 'preparing', startedAt, elapsedMs: 0 };
+    const op: ModelOperation = modelOperationState = { id: randomUUID(), operation, model: name, state: 'accepted', phase: 'preparing', startedAt, elapsedMs: 0 };
     const log = (level: 'info' | 'error', phase: string, detail = '') => {
       op.phase = phase;
       logger.log(level, `model ${operation} model=${name} state=${op.state} phase=${phase} elapsed=${Math.floor((Date.now() - startedAt) / 1000)}s${detail ? ` ${detail}` : ''}`);
@@ -379,7 +502,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       const path = url.pathname;
       if (!authMatches(req, config.token)) { sendError(res, 401, 'Bearer token required'); return; }
       if (path === '/health' && req.method === 'GET') { sendJson(res, ready ? 200 : 503, { ready }); return; }
-      if (path === '/status' && req.method === 'GET') { sendJson(res, 200, await stateWithMetrics()); return; }
+      if (path === '/status' && req.method === 'GET') { sendJson(res, 200, await stateWithMetrics(url.searchParams.get('operationId') ?? undefined)); return; }
 
       if (path === '/workflows' && req.method === 'GET') {
         if (url.search) { sendError(res, 400, 'Workflow listing does not accept options'); return; }
@@ -531,29 +654,25 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       }
       if (path === '/connect' && req.method === 'POST') {
         const body = await readJson(req);
-        if (!record(body)) { sendError(res, 400, 'Expected { modelId? }'); return; }
+        if (!record(body) || (body.operationId !== undefined && (typeof body.operationId !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.operationId)))) {
+          sendError(res, 400, 'Expected { modelId?, operationId? }'); return;
+        }
+        const modelId = typeof body.modelId === 'string' ? body.modelId : undefined;
+        const operationId = typeof body.operationId === 'string' ? body.operationId : undefined;
+        const previous = operationId && recentConnections.get(operationId);
+        if (previous) {
+          if (previous.operation.operation !== 'connect' || previous.requestedModel !== modelId) { sendError(res, 409, 'The operation ID is already in use'); return; }
+          sendJson(res, 202, { operationId }); return;
+        }
         if (transition || runner.isBusy) { sendError(res, 409, `A GPU operation is already active (${activeOperationDetail()})`); return; }
-        modelOperationState = undefined;
-        transition = 'model'; acceptingInference = false;
-        logger.log('info', 'model connect begin; inference paused');
-        const task = (async () => {
-          const runState = await runner.status();
-          if (runState.state === 'running' || runState.state === 'recovery_required') throw new Error('Recover the active generation before connecting a model');
-          await waitForInference();
-          const modelId = typeof body.modelId === 'string' ? body.modelId : undefined;
-          logger.log('info', 'model connect phase=checking_model_catalog');
-          const models = await llama.listModels();
-          const target = modelId ? models.find(model => model.name === modelId) : models.find(model => model.status === 'loaded');
-          if (target?.status !== 'loaded') {
-            const queue = await comfy.queue();
-            if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
-            await comfy.free();
-            await waitForVramRelease();
-          }
-          await runner.connect(modelId);
-        })();
-        void task.then(() => { logger.log('info', 'model connect complete'); acceptingInference = true; transition = undefined; }).catch(error => { logger.log('error', `model connect failed: ${safeError(error)}`); acceptingInference = false; transition = undefined; });
-        await task;
+        const reset = strataHandoff?.needsReset === true && (!modelId || modelId === strataHandoff.model);
+        const op = reserveModelConnection('connect', modelId, operationId);
+        if (operationId) {
+          sendJson(res, 202, { operationId });
+          void runModelConnection(op, modelId, reset).catch(() => undefined);
+          return;
+        }
+        await runModelConnection(op, modelId, reset);
         sendJson(res, 200, { ready: true }); return;
       }
 
@@ -568,7 +687,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         if (!record(body)) { sendError(res, 400, 'Expected a model name'); return; }
         await modelOperation(llamaPath.endsWith('/load') ? 'load' : 'unload', body.model, res); return;
       }
-      const catalogOperation = llamaPath === '/models' && modelOperationState && (
+      const catalogOperation = llamaPath === '/models' && modelOperationState && (modelOperationState.operation === 'load' || modelOperationState.operation === 'unload') && (
         ['accepted', 'running'].includes(modelOperationState.state) || (modelOperationState.state === 'failed' && modelOperationState.operation === 'load')
       ) ? modelOperationState : undefined;
       if (req.method === 'GET' && (catalogOperation || (strata && (llamaPath === '/models' || llamaPath === '/v1/models')))) {
@@ -652,6 +771,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       }
       const recoveredState = await runner.status();
       acceptingInference = recoveredState.state === 'idle' || ['complete', 'failed', 'cancelled'].includes(recoveredState.state);
+      trackStrataHandoff(recoveredState);
       ready = true;
       server.listen(config.listenPort, config.listenHost);
       await once(server, 'listening');

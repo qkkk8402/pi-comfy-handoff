@@ -1,9 +1,9 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { loadConfig, matchingLlamaUrl, saveEnabled, saveManagerUrl } from './config.js';
 import { ComfyClient } from './comfy.js';
-import { ManagerClient, ManagerHttpError, type RunState } from './manager-client.js';
+import { ManagerClient, ManagerConnectionError, ManagerHttpError, type RunState } from './manager-client.js';
 import { projectFile, readProjectJson, writeProjectJson } from './files.js';
 import { applyWorkflowPatch, summarizeApiWorkflow, validateApiWorkflow, type WorkflowPatch } from './workflow.js';
 import { listComfyPresets, prepareComfyPreset } from './presets.js';
@@ -16,11 +16,14 @@ const TERMINAL = new Set(['complete', 'failed', 'cancelled']);
 const COMFY_TOOLS = ['comfy_upload', 'comfy_inspect', 'comfy_workflow', 'comfy_server_workflow', 'comfy_validate', 'comfy_presets', 'comfy_generate'] as const;
 interface LocalRun { version: 1; id: string; startedAt: number; downloaded: Record<string, string> }
 interface Runtime { manager: ManagerClient; comfy: ComfyClient }
-interface SetupContext extends AuthContext { cwd: string; isIdle(): boolean; ui: { input(prompt: string, value: string): Promise<string | undefined>; notify(message: string, level?: string): void } }
+interface SetupContext extends AuthContext { cwd: string; model?: { id?: string }; hasUI?: boolean; isIdle(): boolean; ui: { input(prompt: string, value: string): Promise<string | undefined>; notify(message: string, level?: string): void; setStatus?(key: string, value: string | undefined): void } }
 type AuthContext = { modelRegistry?: { getProviderAuth?: (provider: string) => Promise<{ auth?: { apiKey?: string; baseUrl?: string }; env?: Record<string, string> } | undefined> } };
 
 export default function extension(pi: ExtensionAPI): void {
   const runtimes = new Map<string, Runtime>();
+  const recoverNotices = new Map<string, string>();
+  const recoverMonitors = new Set<string>();
+  const operationStatusOwner = new Map<string, string>();
   const syncDisabledTools = (cwd: string) => {
     if (loadConfig(cwd).enabled) return;
     const comfy = new Set<string>(COMFY_TOOLS);
@@ -310,13 +313,13 @@ export default function extension(pi: ExtensionAPI): void {
           const setting = await ctx.ui.select('接続設定', ['接続先を変更', '接続先を初期値に戻す', '戻る']);
           if (setting && setting !== '戻る') {
             await configureManagerUrl(ctx, runtime(ctx.cwd), setting === '接続先を初期値に戻す');
-            runtimes.delete(ctx.cwd);
           }
           return;
         }
         if (choice === 'LLMを接続（現在のモデル）') {
-          await manager.connect(ctx.model?.id);
-          ctx.ui.notify(`現在のモデル${ctx.model?.id ? ` (${ctx.model.id})` : ''}をLLMに接続しました。`, 'info');
+          const operationId = randomUUID();
+          operationStatusOwner.set(ctx.cwd, operationId);
+          await connectAndWait(manager, ctx.model?.id, operationId, ctx, () => operationStatusOwner.get(ctx.cwd) === operationId);
           return;
         }
         if (choice === '生成をキャンセル') {
@@ -371,11 +374,64 @@ export default function extension(pi: ExtensionAPI): void {
     let state: RunState;
     try { state = await manager.status(); }
     catch { if (local) { ctx.ui.notify('生成状態を確認できません。/comfy メニューから待機・復旧を続けてください。', 'warning'); return { action: 'handled' as const }; } return { action: 'continue' as const }; }
+    const operation = state.modelOperation;
+    if (operation?.operation === 'recover') {
+      const key = `${operation.id}:${operation.state}`;
+      const elapsed = Math.floor(Number(operation.elapsedMs ?? 0) / 1000);
+      if (operation.state === 'accepted' || operation.state === 'running') {
+        setStatus(ctx, `VRAM復旧 ${displayOperationPhase(operation.phase ?? operation.state)} · ${elapsed}秒`);
+        if (recoverNotices.get(ctx.cwd) !== operation.id) {
+          recoverNotices.set(ctx.cwd, operation.id);
+          ctx.ui.notify(`VRAM managerがモデル復旧を実行中です（${displayOperationPhase(operation.phase ?? operation.state)}）。`, 'warning');
+        }
+        void monitorRecovery(ctx.cwd, manager, operation.id, ctx).catch(() => undefined);
+      }
+      if (operation.state !== 'accepted' && operation.state !== 'running' && recoverNotices.get(ctx.cwd) !== key) {
+        recoverNotices.set(ctx.cwd, key);
+        setStatus(ctx, operation.state === 'complete' ? 'VRAM復旧完了' : 'VRAM復旧失敗');
+        ctx.ui.notify(operation.state === 'complete'
+          ? 'VRAM managerのモデル復旧が完了しました。'
+          : `VRAM managerのモデル復旧に失敗しました。${operation.error ? `\n${operation.error}` : ''}`, operation.state === 'complete' ? 'info' : 'warning');
+      }
+    }
     if (local || busy(state)) {
       ctx.ui.notify('ComfyUI処理が実行中か復旧待ちです。/comfy メニューから状態を確認してください。', 'warning');
       return { action: 'handled' as const };
     }
     return { action: 'continue' as const };
+  });
+
+  pi.on('agent_end', async (event, ctx) => {
+    if (!ctx.hasUI || !loadConfig(ctx.cwd).enabled) return;
+    const last = event.messages.at(-1);
+    if (last?.role !== 'assistant' || last.stopReason !== 'error') return;
+    const errorText = [last.errorMessage, last.content]
+      .flatMap(value => typeof value === 'string' ? [value] : Array.isArray(value) ? value.map(part => typeof part === 'string' ? part : 'text' in part ? part.text : '') : [])
+      .join('\n');
+    if (!/the engine stopped unexpectedly|the engine stopped while this request waited; it was not sent|strata stopped after the automatic recovery attempt|strata automatic recovery failed/i.test(errorText)) return;
+    try {
+      const { manager } = await refreshAuth(ctx, ctx.cwd);
+      const state = await manager.status();
+      const operation = state.modelOperation;
+      if (operation?.operation !== 'recover') return;
+      if (operation.state === 'complete' || operation.state === 'failed') {
+        const key = `${operation.id}:${operation.state}`;
+        if (recoverNotices.get(ctx.cwd) !== key) {
+          recoverNotices.set(ctx.cwd, key);
+          setStatus(ctx, operation.state === 'complete' ? 'VRAM復旧完了' : 'VRAM復旧失敗');
+          ctx.ui.notify(operation.state === 'complete'
+            ? 'VRAM managerのモデル復旧が完了しました。もう一度送信してください。'
+            : `VRAM managerのモデル復旧に失敗しました。${operation.error ? `\n${operation.error}` : ''}`, operation.state === 'complete' ? 'info' : 'warning');
+        }
+        return;
+      }
+      if (operation.state !== 'accepted' && operation.state !== 'running') return;
+      if (recoverNotices.get(ctx.cwd) !== operation.id) {
+        recoverNotices.set(ctx.cwd, operation.id);
+        ctx.ui.notify(`LLM処理がエラー終了しました。VRAM managerのモデル復旧は継続中です（${operation.phase ?? operation.state}）。`, 'warning');
+      }
+      void monitorRecovery(ctx.cwd, manager, operation.id, ctx).catch(() => undefined);
+    } catch { /* Keep the original assistant error as the primary result. */ }
   });
 
   async function ensureSetupAllowed(ctx: { cwd: string; isIdle(): boolean }, initial: Runtime): Promise<void> {
@@ -398,26 +454,154 @@ export default function extension(pi: ExtensionAPI): void {
     if (value === undefined) return;
     await ensureSetupAllowed(ctx, initial);
     await saveManagerUrl(ctx.cwd, value.trim() || (reset ? defaultUrl : config.managerUrl));
-    ctx.ui.notify('VRAM manager接続先を保存しました。llama.cppの接続先も変更する場合は /login llama.cpp を実行してください。', 'info');
+    // Rebuild from the saved config before probing. refreshAuth applies the provider key
+    // only when its llama.cpp URL matches this newly selected manager URL.
+    runtimes.delete(ctx.cwd);
+    operationStatusOwner.set(ctx.cwd, `url:${Date.now()}`);
+    const updated = await refreshAuth(ctx, ctx.cwd);
+    try {
+      const state = await updated.manager.status();
+      setStatus(ctx, `VRAM manager接続確認済み · ${state.state}`);
+      ctx.ui.notify(`VRAM manager接続先を保存し、認証付きstatus確認に成功しました（状態: ${state.state}）。llama.cppの接続先も変更する場合は /login llama.cpp を実行してください。`, 'info');
+    } catch (error) {
+      const reason = error instanceof ManagerHttpError && (error.status === 401 || error.status === 403)
+        ? `認証拒否 (HTTP ${error.status})。新しい接続先のAPIキーを確認してください。`
+        : error instanceof ManagerConnectionError ? `新しい接続先から応答がありません。${errorMessage(error)}`
+          : `status確認に失敗しました。${errorMessage(error)}`;
+      setStatus(ctx, 'VRAM manager接続確認失敗');
+      ctx.ui.notify(`VRAM manager接続先は保存しましたが、${reason}`, 'warning');
+    }
   }
+
+  function monitorRecovery(cwd: string, manager: ManagerClient, operationId: string, ctx: { hasUI?: boolean; ui: { notify(message: string, level?: string): void; setStatus?(key: string, value: string | undefined): void } }): Promise<void> {
+    const key = `${cwd}:${operationId}`;
+    if (recoverMonitors.has(key)) return Promise.resolve();
+    recoverMonitors.add(key);
+    operationStatusOwner.set(cwd, `recover:${operationId}`);
+    return (async () => {
+      const deadline = Date.now() + 10 * 60_000;
+      let retry = manager.config.timeouts.pollMs;
+      try {
+        while (Date.now() < deadline) {
+          if (operationStatusOwner.get(cwd) !== `recover:${operationId}` || runtimes.get(cwd)?.manager !== manager) return;
+          let state: RunState;
+          try { state = await manager.status(operationId); }
+          catch (error) {
+            if (!retryable(error)) return;
+            await delay(retry);
+            retry = Math.min(15_000, Math.max(retry * 2, manager.config.timeouts.pollMs));
+            continue;
+          }
+          if (operationStatusOwner.get(cwd) !== `recover:${operationId}` || runtimes.get(cwd)?.manager !== manager) return;
+          const operation = state.modelOperation;
+          // A later operation replaced the tracked one; its state cannot prove this recovery finished.
+          if (operation?.id !== operationId || operation.operation !== 'recover') return;
+          const elapsed = Math.floor(Number(operation.elapsedMs ?? 0) / 1000);
+          if (operation.state === 'complete' || operation.state === 'failed') {
+            const noticeKey = `${operationId}:${operation.state}`;
+            if (recoverNotices.get(cwd) !== noticeKey) {
+              recoverNotices.set(cwd, noticeKey);
+              setStatus(ctx, operation.state === 'complete' ? 'VRAM復旧完了' : 'VRAM復旧失敗');
+              ctx.ui.notify(operation.state === 'complete'
+                ? 'VRAM managerのモデル復旧が完了しました。もう一度送信してください。'
+                : `VRAM managerのモデル復旧に失敗しました。${operation.error ? `\n${operation.error}` : ''}`, operation.state === 'complete' ? 'info' : 'warning');
+            }
+            return;
+          }
+          setStatus(ctx, `VRAM復旧 ${displayOperationPhase(operation.phase ?? operation.state)} · ${elapsed}秒`);
+          retry = manager.config.timeouts.pollMs;
+          await delay(retry);
+        }
+      } finally { recoverMonitors.delete(key); }
+    })();
+  }
+}
+
+interface ConnectWaitContext extends WaitStatusContext { signal?: AbortSignal; ui: { notify(message: string, level?: string): void; setStatus?(key: string, value: string | undefined): void } }
+
+async function connectAndWait(
+  manager: ManagerClient, modelId: string | undefined, operationId: string,
+  ctx: ConnectWaitContext, ownsStatus: () => boolean,
+): Promise<void> {
+  const report = (status: string, message: string, level: 'info' | 'warning') => {
+    if (!ownsStatus()) return;
+    setStatus(ctx, status);
+    ctx.ui.notify(message, level);
+  };
+  const connected = (model?: string) => report(
+    `LLM接続完了${model ? ` · ${model}` : ''}`,
+    `LLMに接続しました${model ? `（${model}）` : ''}。`, 'info',
+  );
+
+  setStatus(ctx, 'LLM接続を依頼中');
+  let lastError: unknown;
+  try {
+    const response = await manager.connect(modelId, operationId);
+    if (response.ready === true && !response.operationId) {
+      connected(modelId);
+      return;
+    }
+  } catch (error) {
+    if (definitelyRejected(error)) {
+      report('LLM接続失敗', `LLM接続に失敗しました。\n${errorMessage(error)}`, 'warning');
+      return;
+    }
+    // The request can succeed on the host even when its response is lost.
+    lastError = error;
+  }
+
+  const pollMs = manager.config.timeouts.pollMs;
+  const started = Date.now();
+  let deadline = started + 30_000;
+  let observed = false;
+  let retry = pollMs;
+  while (ownsStatus() && !ctx.signal?.aborted && Date.now() < deadline) {
+    try {
+      const op = (await manager.status(operationId)).modelOperation;
+      if (!ownsStatus() || ctx.signal?.aborted) break;
+      if (op?.id === operationId && op.operation === 'connect') {
+        if (op.state === 'complete') { connected(op.model || modelId); return; }
+        if (op.state === 'failed') {
+          report('LLM接続失敗', `LLM接続に失敗しました。${op.error ? `\n${op.error}` : ''}`, 'warning');
+          return;
+        }
+        if (!observed) { observed = true; deadline = Date.now() + 10 * 60_000; }
+        const elapsed = Math.floor((op.elapsedMs ?? Date.now() - started) / 1000);
+        setStatus(ctx, `LLM接続 ${displayOperationPhase(op.phase ?? op.state)} · ${elapsed}秒`);
+        retry = pollMs;
+      } else {
+        setStatus(ctx, 'LLM接続状態を確認中');
+      }
+    } catch (error) {
+      if (!ownsStatus()) return;
+      lastError = error;
+      setStatus(ctx, 'LLM接続状態を確認中 · 応答待ち');
+    }
+    try { await delay(Math.min(retry, Math.max(0, deadline - Date.now())), ctx.signal); }
+    catch { break; }
+    retry = Math.max(pollMs, Math.min(15_000, retry * 2));
+  }
+  report('LLM接続結果未確認',
+    `LLM接続の結果を確認できませんでした。ホスト側で処理が続いている可能性があります。/comfy status で確認してください。${lastError ? `\n${errorMessage(lastError)}` : ''}`, 'warning');
 }
 
 function formatComfyStatus(state: RunState | undefined, local: LocalRun | undefined, managerUrl: string, modelId?: string): string {
   if (!state) return [`ComfyUI / VRAM manager`, `状態: 確認できません${local ? `（保存済み生成 ${local.id} の待機記録あり）` : ''}`, `接続先: ${managerUrl}`, `モデル: ${modelId ?? '未選択'}`, '次の操作: 接続設定からURLを確認してください。'].join('\n');
-  const modelOperation = state.modelOperation && typeof state.modelOperation === 'object' ? state.modelOperation as Record<string, unknown> : undefined;
+  const modelOperation = state.modelOperation;
   const vram = state.vram ?? state.vramUsed ?? state.vram_used;
   const vramText = typeof vram === 'number' ? `${Math.round(vram / (vram > 1024 * 1024 ? 1024 * 1024 : 1))} MiB`
     : vram && typeof vram === 'object' && ('usedMiB' in vram || 'freeMiB' in vram)
       ? `使用 ${String((vram as Record<string, unknown>).usedMiB ?? '不明')} / 空き ${String((vram as Record<string, unknown>).freeMiB ?? '不明')} / 合計 ${String((vram as Record<string, unknown>).totalMiB ?? '不明')} MiB`
       : vram === undefined ? '不明' : typeof vram === 'object' ? JSON.stringify(vram) : String(vram);
   const stateLabel: Record<string, string> = { idle: '待機中', running: '実行中', complete: '完了', failed: '失敗', cancelled: 'キャンセル済み', recovery_required: '復旧が必要' };
-  const phaseLabel: Record<string, string> = { idle: '待機中', queued: '待ち行列', generating: '生成中', starting: '起動中', loading_model: 'モデル読込中', unloading_model: 'モデル解放中', unloading_llm: 'LLM解放中', freeing_comfy: 'ComfyUIメモリ解放中', restoring_llm: 'LLM復元中', recovering: '復旧中', recovery_required: '復旧が必要', complete: '完了', failed: '失敗', cancelled: 'キャンセル済み', waiting_on_host: 'ホスト側の完了待ち' };
+  const phaseLabel: Record<string, string> = { idle: '待機中', queued: '待ち行列', generating: '生成中', starting: '起動中', loading_model: 'モデル読込中', unloading_model: 'モデル解放中', unloading_llm: 'LLM解放中', freeing_comfy: 'ComfyUIメモリ解放中', restoring_llm: 'LLM復元中', recovering: '復旧中', recovery_required: '復旧が必要', complete: '完了', failed: '失敗', cancelled: 'キャンセル済み', waiting_on_host: 'ホスト側の完了待ち', preparing: '準備中', waiting_for_inference: '推論完了待ち', checking_model_catalog: 'モデル一覧確認中', llama_unload: 'LLMモデル解放中', freeing_comfyui: 'ComfyUIメモリ解放中', waiting_for_vram: 'VRAM解放待ち', llama_load: 'LLMモデル読込中', loaded: 'モデル読込済み', retry_limit: '復旧再試行上限', retrying_llm_restore: 'LLM復元を再試行中' };
   const action = state.state === 'recovery_required' ? 'ComfyUIを再起動した場合は、起動後に「生成の待機・復旧を続ける」を選んでください。'
     : busy(state) ? 'メニューから待機を続けるか、必要なら生成をキャンセルできます。'
       : state.state === 'failed' ? 'エラーを確認し、必要ならComfyUIを復旧してください。'
         : '生成するには comfy_generate ツールを使えます。';
+  const operationLabel: Record<string, string> = { connect: 'LLM接続', load: 'LLMモデル読込', unload: 'LLMモデル解放', recover: 'モデル復旧' };
   const modelOperationLines = modelOperation ? [
-    `モデル操作: ${String(modelOperation.operation ?? 'unknown')} ${String(modelOperation.model ?? '')} / ${String(modelOperation.phase ?? modelOperation.state ?? 'unknown')} / ${Math.floor(Number(modelOperation.elapsedMs ?? 0) / 1000)}秒`,
+    `モデル操作: ${operationLabel[String(modelOperation.operation)] ?? String(modelOperation.operation ?? '不明')} ${String(modelOperation.model ?? '')} / ${phaseLabel[String(modelOperation.phase)] ?? String(modelOperation.phase ?? modelOperation.state ?? '不明')} / ${Math.floor(Number(modelOperation.elapsedMs ?? 0) / 1000)}秒`,
     ...(typeof modelOperation.error === 'string' ? [`モデル操作エラー: ${modelOperation.error}`] : []),
   ] : [];
   return [`ComfyUI / VRAM manager`, `状態: ${stateLabel[state.state] ?? state.state}`, `段階: ${state.phase ? phaseLabel[state.phase] ?? state.phase : '不明'}`, `管理サーバー: ${managerUrl}`, `モデル: ${modelId ?? '未選択'}`, `VRAM: ${vramText}`, ...modelOperationLines, ...(local ? [`Pi待機記録: ${local.id}`] : []), ...(state.error ? [`エラー: ${state.error}`] : []), `次の操作: ${action}`].join('\n');
@@ -431,6 +615,11 @@ function notifyRunResult(ctx: { ui: { notify(message: string, level?: string): v
     : result.state === 'recovery_required' ? `生成状態の復旧が必要です。/comfy メニューから再度お試しください。${result.error ? `\nエラー: ${result.error}` : ''}${outputs.length ? `\n取得済み出力:\n${outputs.join('\n')}` : ''}`
       : `生成状態: ${result.state ?? '不明'}${result.error ? `\nエラー: ${result.error}` : ''}${outputs.length ? `\n出力:\n${outputs.join('\n')}` : ''}`;
   ctx.ui.notify(message, result.state === 'failed' || result.state === 'recovery_required' ? 'warning' : 'info');
+}
+
+function setStatus(ctx: WaitStatusContext, value: string | undefined): void {
+  try { if (ctx.hasUI) ctx.ui?.setStatus?.('comfy-operation', value); }
+  catch { /* The UI may close before the host operation finishes. */ }
 }
 
 async function waitForRun(
@@ -579,6 +768,15 @@ function emitProgress(onUpdate: RunWaitContext['onUpdate'], value: unknown): voi
 function setWaitStatus(ctx: WaitStatusContext, value: string | undefined): void {
   try { if (ctx.hasUI) ctx.ui?.setStatus?.('comfy', value); }
   catch { /* The UI may close before the host job finishes. */ }
+}
+function displayOperationPhase(phase: string): string {
+  const labels: Record<string, string> = {
+    preparing: '準備中', waiting_for_inference: '推論完了待ち', checking_model_catalog: 'モデル一覧確認中',
+    llama_unload: 'LLMモデル解放中', freeing_comfyui: 'ComfyUIメモリ解放中', waiting_for_vram: 'VRAM解放待ち',
+    llama_load: 'LLMモデル読込中', loaded: 'モデル読込済み', retry_limit: '復旧再試行上限',
+    retrying_llm_restore: 'LLM復元を再試行中', accepted: '受付済み', running: '実行中', complete: '完了', failed: '失敗',
+  };
+  return labels[phase] ?? phase;
 }
 function updateWaitStatus(ctx: WaitStatusContext, state: RunState, started: number): void {
   const elapsed = Math.floor((Date.now() - started) / 60_000);

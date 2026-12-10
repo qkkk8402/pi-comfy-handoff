@@ -11,8 +11,19 @@ export interface RunState {
   phase?: string;
   completed?: Array<{ promptId: string; outputs: OutputRef[] }>;
   error?: string;
+  modelOperation?: ManagerModelOperation;
   [key: string]: unknown;
 }
+export interface ManagerModelOperation {
+  id: string;
+  operation: 'connect' | 'load' | 'unload' | 'recover';
+  model: string;
+  state: 'accepted' | 'running' | 'complete' | 'failed';
+  phase?: string;
+  elapsedMs?: number;
+  error?: string;
+}
+export interface ConnectResponse { operationId?: string; ready?: boolean }
 export interface GenerateRequest { id: string; modelId?: string; workflows: Workflow[] }
 
 export class ManagerHttpError extends Error {
@@ -48,8 +59,9 @@ export class ManagerClient {
     this.config.apiKey = apiKey;
   }
 
-  async status(): Promise<RunState> {
-    const value = await this.json('/status');
+  async status(operationId?: string): Promise<RunState> {
+    const query = operationId ? `?operationId=${encodeURIComponent(operationId)}` : '';
+    const value = await this.json(`/status${query}`);
     if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.state !== 'string') {
       throw new Error('VRAM manager /status returned an invalid state');
     }
@@ -68,8 +80,15 @@ export class ManagerClient {
     return await this.json('/recover', { method: 'POST', body: JSON.stringify(id ? { id } : {}) }) as RunState;
   }
 
-  async connect(modelId?: string): Promise<unknown> {
-    return await this.json('/connect', { method: 'POST', body: JSON.stringify(modelId ? { modelId } : {}) });
+  async connect(modelId?: string, operationId?: string): Promise<ConnectResponse> {
+    const body: Record<string, string> = {};
+    if (modelId) body.modelId = modelId;
+    if (operationId) body.operationId = operationId;
+    const value = await this.json('/connect', { method: 'POST', body: JSON.stringify(body) });
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      throw new Error('VRAM manager /connect returned an invalid response');
+    }
+    return value as ConnectResponse;
   }
 
   async listWorkflows(): Promise<string[]> {

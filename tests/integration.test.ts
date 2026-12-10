@@ -62,7 +62,11 @@ test('Pi uploads, validates, submits once, waits beyond one request timeout and 
       res.end('{"name":"input.png","subfolder":"","type":"input"}'); return;
     }
     if (req.url?.startsWith('/comfy/view?')) { calls.push('download'); res.end(image); return; }
-    if (req.url === '/cancel' || req.url === '/recover' || req.url === '/connect') {
+    if (req.url === '/connect') {
+      calls.push(req.url); await jsonBody(req); res.setHeader('content-type', 'application/json');
+      res.end('{"ready":true}'); return;
+    }
+    if (req.url === '/cancel' || req.url === '/recover') {
       calls.push(req.url); const result = await jsonBody(req); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ ...run, ...result })); return;
     }
     if (req.url === '/v1/chat/completions') { inferenceBypass++; res.statusCode = 500; res.end('{}'); return; }
@@ -86,7 +90,7 @@ test('Pi uploads, validates, submits once, waits beyond one request timeout and 
     assert.equal(result.details.state, 'complete');
     assert.equal(submits, 1);
     assert.equal(inferenceBypass, 0);
-    assert.equal(statuses.size, 0, 'wait status must clear when the run finishes');
+    assert.equal(statuses.has('comfy'), false, 'generation wait status must clear when the run finishes');
     const output = result.details.completed[0].outputs[0].path;
     assert.deepEqual(await readFile(output), image);
     assert.ok((await stat(output)).size > 0);
@@ -209,7 +213,7 @@ test('/comfy connection menu replaces an unreachable manager URL and keeps proje
 
     assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { managerUrl: newUrl, outputDir: 'renders', stateDir: '.saved-state' });
     await tools.get('comfy_inspect').execute('new', {}, undefined, undefined, ctx);
-    assert.deepEqual(calls, ['/comfy/object_info']);
+    assert.deepEqual(calls, ['/status', '/comfy/object_info']);
   } finally { await close(server); await rm(cwd, { recursive: true, force: true }); }
 });
 

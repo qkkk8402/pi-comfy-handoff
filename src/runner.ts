@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ComfyAdapter, HostConfig, GenerationResult, LlamaAdapter, ModelState, Workflow } from './types.js';
 import { OutcomeUnknown } from './types.js';
+import { isStrataLoadFailure } from './strata-recovery.js';
 
 export interface RunState {
   id: string;
@@ -12,6 +13,8 @@ export interface RunState {
   promptId?: string;
   completed: GenerationResult[];
   error?: string;
+  /** Persisted guard shared with manager inference recovery for this run/handoff. */
+  strataRecoveryAttempted?: boolean;
   updatedAt: number;
 }
 export interface RunnerOptions {
@@ -35,7 +38,7 @@ export class Runner {
   private writes: Promise<void> = Promise.resolve();
   private readonly journalPath: string;
   private observedSignature = '';
-  constructor(private readonly config: HostConfig, private readonly adapters: { llama: LlamaAdapter; comfy: ComfyAdapter; waitForVramRelease?: (minFreeMiB?: number) => Promise<void>; onState?: (state: RunnerStateObservation) => void }) {
+  constructor(private readonly config: HostConfig & { llmBackend?: 'llama.cpp' | 'strata' }, private readonly adapters: { llama: LlamaAdapter; comfy: ComfyAdapter; waitForVramRelease?: (minFreeMiB?: number) => Promise<void>; onState?: (state: RunnerStateObservation) => void }) {
     this.journalPath = join(config.stateDir, 'runner-state.json');
   }
 
@@ -66,6 +69,18 @@ export class Runner {
     journal.phase = 'recovery_required'; journal.state = 'recovery_required';
     journal.error = 'Manager restarted during this generation; explicit recovery is required';
     await this.persist(journal);
+  }
+
+  async markStrataRecoveryAttempted(runId: string): Promise<void> {
+    await this.exclusive(async () => {
+      const journal = await this.readJournal();
+      if (!journal || journal.id !== runId || !TERMINAL.has(journal.state)) {
+        throw new Error('Strata recovery can only be marked for the matching terminal run');
+      }
+      if (journal.strataRecoveryAttempted) throw new Error('Strata recovery was already attempted for this run');
+      journal.strataRecoveryAttempted = true;
+      await this.persist(journal);
+    });
   }
 
   async generate(workflows: Workflow[], options: RunnerOptions = {}): Promise<RunState> {
@@ -248,7 +263,23 @@ export class Runner {
       for (const model of state.snapshot) {
         if (model.status === 'loaded') {
           const now = await this.adapters.llama.listModels();
-          if (now.find(item => item.name === model.name)?.status !== 'loaded') await this.adapters.llama.load(model.name);
+          if (now.find(item => item.name === model.name)?.status !== 'loaded') {
+            try {
+              await this.adapters.llama.load(model.name);
+            } catch (error) {
+              if (this.config.llmBackend !== 'strata' || state.strataRecoveryAttempted || !isStrataLoadFailure(error)) throw error;
+              // A confirmed Strata engine death on explicit load gets one unload/load cycle.
+              // Never replay any inference request or workflow here.
+              state.strataRecoveryAttempted = true;
+              state.phase = 'retrying_llm_restore';
+              await this.persist(state);
+              await this.ensureComfyIdle();
+              await this.adapters.llama.unload(model.name);
+              if (this.adapters.waitForVramRelease) await this.adapters.waitForVramRelease(this.config.minFreeMiB);
+              else if (this.adapters.comfy.waitForRelease) await this.adapters.comfy.waitForRelease(this.config.minFreeMiB);
+              await this.adapters.llama.load(model.name);
+            }
+          }
         }
       }
       state.state = finalState; state.phase = finalState; state.updatedAt = Date.now(); await this.persist(state);
@@ -282,7 +313,7 @@ export class Runner {
     }
     throw new Error(`ComfyUI prompt ${id} remains queued after cancellation`);
   }
-  private resolveTarget(models: ModelState[], requested?: string): ModelState | undefined {
+  resolveTarget(models: ModelState[], requested?: string): ModelState | undefined {
     const name = requested || this.config.llamaModel;
     if (name) {
       const found = models.find(item => item.name === name);
@@ -327,7 +358,7 @@ export class Runner {
       try { this.adapters.onState?.(observation); } catch { /* observers must not affect generation */ }
     }
   }
-  private publicState(state: Journal): RunState { const { id, phase, state: status, model, promptId, completed, error, updatedAt } = state; return { id, phase, state: status, model, promptId, completed: structuredClone(completed), error, updatedAt }; }
+  private publicState(state: Journal): RunState { const { id, phase, state: status, model, promptId, completed, error, strataRecoveryAttempted, updatedAt } = state; return { id, phase, state: status, model, promptId, completed: structuredClone(completed), error, ...(strataRecoveryAttempted ? { strataRecoveryAttempted } : {}), updatedAt }; }
 }
 class CancelRequested extends Error {}
 function isAbort(error: unknown, signal?: AbortSignal): boolean { return signal?.aborted === true || (error instanceof Error && error.name === 'AbortError'); }
