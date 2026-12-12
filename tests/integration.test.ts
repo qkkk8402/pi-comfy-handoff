@@ -83,9 +83,11 @@ test('Pi uploads, validates, submits once, waits beyond one request timeout and 
     await commands.get('comfy').handler('', ctx);
     assert.ok(calls.includes('/connect'));
     const execute = (name: string, args: unknown, signal?: AbortSignal) => tools.get(name).execute(`call-${name}`, args, signal, undefined, ctx);
-    await execute('comfy_upload', { path: 'input.png' });
+    await execute('comfy_workflow', { action: 'upload', path: 'input.png' });
     await execute('comfy_workflow', { action: 'create', path: 'workflow.json', workflow: { '1': { class_type: 'Fixture', inputs: { prompt: 'test' } } } });
-    assert.equal((await execute('comfy_validate', { path: 'workflow.json' })).details.valid, true);
+    assert.equal((await execute('comfy_workflow', { action: 'inspect', path: 'workflow.json' })).details.nodeCount, 1);
+    await execute('comfy_workflow', { action: 'patch', path: 'workflow.json', patches: [{ op: 'setInput', nodeId: '1', input: 'prompt', value: 'test' }] });
+    assert.equal((await execute('comfy_workflow', { action: 'validate', path: 'workflow.json' })).details.valid, true);
     const result = await execute('comfy_generate', { path: 'workflow.json' });
     assert.equal(result.details.state, 'complete');
     assert.equal(submits, 1);
@@ -140,7 +142,7 @@ test('preset generation applies named overrides and returns one safe bounded ima
     const { tools } = register();
     const updates: Array<{ state?: string; phase?: string }> = [];
     const ctx = { cwd, hasUI: true, model: { id: 'fixture-model' }, abort() {}, ui: { setStatus() { throw new Error('display disconnected'); } } };
-    const presets = await tools.get('comfy_presets').execute('presets', {}, undefined, undefined, ctx);
+    const presets = await tools.get('comfy_workflow').execute('presets', { action: 'presets' }, undefined, undefined, ctx);
     assert.equal(presets.details[0].name, 'portrait');
     await assert.rejects(tools.get('comfy_generate').execute('bad-combo', { path: 'portrait.json', preset: 'portrait' }, undefined, undefined, ctx), /exactly one/);
     const result = await tools.get('comfy_generate').execute('preset-preview', { preset: 'portrait', inputs: { prompt: 'override' }, preview: true }, undefined,
@@ -181,10 +183,10 @@ test('/comfy connection menu changes one manager URL, keeps other settings, and 
     const answers: Array<string | undefined> = [newUrl];
     const ctx = { cwd, hasUI: true, isIdle: () => true, model: undefined,
       ui: { async select(_prompt: string, options: string[]) { return options.includes('接続設定') ? '接続設定' : '接続先を変更'; }, input: async () => answers.shift(), notify() {}, setStatus() {} } };
-    await tools.get('comfy_inspect').execute('old', {}, undefined, undefined, ctx);
+    await tools.get('comfy_workflow').execute('old', { action: 'nodes' }, undefined, undefined, ctx);
     await commands.get('comfy').handler('', ctx);
     assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { managerUrl: newUrl, outputDir: 'renders', apiKeyEnv: 'CUSTOM', timeouts: { pollMs: 5 } });
-    await tools.get('comfy_inspect').execute('new', {}, undefined, undefined, ctx);
+    await tools.get('comfy_workflow').execute('new', { action: 'nodes', nodeClass: 'Fixture' }, undefined, undefined, ctx);
     assert.ok(calls.includes('old:/comfy/object_info'));
     assert.ok(calls.includes('new:/comfy/object_info'));
   } finally { await Promise.all([oldServer, newServer].map(close)); await rm(cwd, { recursive: true, force: true }); }
@@ -212,7 +214,7 @@ test('/comfy connection menu replaces an unreachable manager URL and keeps proje
     await commands.get('comfy').handler('', ctx);
 
     assert.deepEqual(JSON.parse(await readFile(config, 'utf8')), { managerUrl: newUrl, outputDir: 'renders', stateDir: '.saved-state' });
-    await tools.get('comfy_inspect').execute('new', {}, undefined, undefined, ctx);
+    await tools.get('comfy_workflow').execute('new', { action: 'nodes' }, undefined, undefined, ctx);
     assert.deepEqual(calls, ['/status', '/comfy/object_info']);
   } finally { await close(server); await rm(cwd, { recursive: true, force: true }); }
 });
@@ -294,7 +296,7 @@ test('Comfy and manager auth follows matching llama.cpp login, refreshes logout,
       modelRegistry: { async getProviderAuth(provider: string) { assert.equal(provider, 'llama.cpp'); return auth; } },
       ui: { notify(message: string) { notifications.push(message); }, async input() { return undefined; }, setStatus() {} },
     };
-    const inspect = () => tools.get('comfy_inspect').execute('auth-inspect', {}, undefined, undefined, ctx);
+    const inspect = () => tools.get('comfy_workflow').execute('auth-inspect', { action: 'nodes' }, undefined, undefined, ctx);
     const lastRequest = () => seen.at(-1)!;
 
     // The provider-scoped URL takes precedence over auth.baseUrl.
@@ -305,7 +307,7 @@ test('Comfy and manager auth follows matching llama.cpp login, refreshes logout,
     await commands.get('comfy').handler('status', ctx);
     assert.equal(lastRequest().path, '/status');
     assert.equal(lastRequest().authorization, 'Bearer login-one');
-    await tools.get('comfy_upload').execute('auth-upload', { path: 'input.png' }, undefined, undefined, ctx);
+    await tools.get('comfy_workflow').execute('auth-upload', { action: 'upload', path: 'input.png' }, undefined, undefined, ctx);
     assert.equal(lastRequest().path, '/comfy/upload/image');
     assert.equal(lastRequest().authorization, 'Bearer login-one');
 

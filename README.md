@@ -142,9 +142,24 @@ Pi 本体と pi-web のどちらでも、`/comfy` でマネージャーの URL �
 
 ## ワークフローと生成
 
-Pi拡張はノード仕様の取得、API形式ワークフローの作成・編集・検証、入力ファイルのアップロード、生成と出力ダウンロードを提供します。`comfy_server_workflow`ツールではComfyUIサーバーの既定ユーザー領域にある`workflows/`内のJSONを一覧・取得・保存できます。画面用JSONもそのまま扱えます。保存時は既存ファイルを上書きする場合に`overwrite: true`を指定してください。ローカルの`comfy_workflow`とは別の保存先です。API形式変換やユーザー切替は行いません。
+Pi拡張はワークフロー操作を`comfy_workflow`にまとめています。`action`で操作を選び、必要な引数を`action`と同じ階層に指定します。
 
-一覧は`workflows/portrait.json`のようなパスの配列を返し、その値を`get`または`save`の`path`にそのまま渡せます。`.json`以外の項目は一覧から除外します。例: `{"action":"get","path":"workflows/portrait.json"}`。保存には`path`とJSONオブジェクトの`workflow`を指定し、既存ファイルを置き換える場合だけ`overwrite: true`を指定します。
+| action | 用途 | 主な引数 |
+| --- | --- | --- |
+| `upload` | プロジェクト内の入力ファイルをComfyUIへアップロード | `path` |
+| `nodes` | ComfyUIのノードクラス一覧、または指定クラスの仕様を取得 | `nodeClass`（任意。省略すると一覧） |
+| `inspect` | プロジェクト内のAPI形式ワークフローを要約 | `path` |
+| `create` | API形式ワークフローを作成 | `path`, `workflow` |
+| `patch` | API形式ワークフローを編集 | `path`, `patches` |
+| `list` | ComfyUIサーバーの`workflows/`内のJSONを一覧 | なし |
+| `get` | サーバー上のワークフローJSONを取得 | `path` |
+| `save` | サーバー上の`workflows/`へJSONを保存 | `path`, `workflow`, `overwrite`（任意） |
+| `validate` | API形式ワークフローをComfyUIのノード仕様と照合 | `path` |
+| `presets` | プロジェクトのプリセットと入力定義を一覧 | なし |
+
+サーバー上のワークフローは画面用JSONもそのまま扱えます。API形式への変換やユーザー切替は行いません。一覧が返す`workflows/portrait.json`のようなパスを`get`や`save`の`path`にそのまま渡せます。`.json`以外は一覧から除外されます。既存ファイルを上書きするときだけ`overwrite: true`を指定します。例: `{"action":"get","path":"workflows/portrait.json"}`。
+
+従来の`comfy_upload`、`comfy_inspect`、`comfy_server_workflow`、`comfy_validate`、`comfy_presets`は`comfy_workflow`へ移行しました。たとえばアップロードは`{"action":"upload","path":"inputs/photo.png"}`、ノード仕様の取得は`{"action":"nodes","nodeClass":"KSampler"}`、プリセット一覧は`{"action":"presets"}`です。旧ツール名ではなく、`action`と必要な引数を指定してください。`comfy_generate`は従来どおり生成に使います。
 
 ComfyUI画面のキャンバス形式との同期や、モデルのダウンロードは対象外です。
 
@@ -158,7 +173,7 @@ cp /path/to/pi-comfy-handoff/examples/comfy-presets.example.json .pi/comfy-prese
 cp /path/to/pi-comfy-handoff/examples/text-to-image.api.json workflows/text-to-image.api.json
 ```
 
-`comfy_presets` で名前と入力を確認できます。生成例では `checkpoint` に ComfyUI にインストール済みのチェックポイント名を渡します。
+`comfy_workflow` の `presets` action で名前と入力を確認できます。生成例では `checkpoint` に ComfyUI にインストール済みのチェックポイント名を渡します。
 
 ```json
 {

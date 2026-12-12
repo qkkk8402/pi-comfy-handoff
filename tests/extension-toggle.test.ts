@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import extension from '../src/extension.js';
 
-const comfyTools = ['comfy_upload', 'comfy_inspect', 'comfy_workflow', 'comfy_server_workflow', 'comfy_validate', 'comfy_presets', 'comfy_generate'];
+const comfyTools = ['comfy_workflow', 'comfy_generate'];
 
 function harness(initial: string[] = [...comfyTools, 'read', 'bash']) {
   const tools = new Map<string, any>();
@@ -41,6 +41,7 @@ test('disabled tools are removed on startup and next turn, other tools stay acti
     await mkdir(join(cwd, '.pi'), { recursive: true });
     await writeFile(join(cwd, '.pi/comfyui.json'), JSON.stringify({ enabled: false }));
     const h = harness();
+    assert.deepEqual([...h.tools.keys()], comfyTools);
     const ctx = context(cwd);
     let httpCalls = 0;
     t.mock.method(globalThis, 'fetch', async () => { httpCalls++; throw new TypeError('unexpected HTTP request'); });
@@ -51,9 +52,13 @@ test('disabled tools are removed on startup and next turn, other tools stay acti
     assert.ok(ctx.messages.some(message => message.includes('無効')));
     assert.deepEqual(ctx.calls, []);
     for (const [name, args] of [
-      ['comfy_upload', { path: 'x' }], ['comfy_inspect', {}], ['comfy_workflow', { action: 'inspect', path: 'x' }],
-      ['comfy_server_workflow', { action: 'list' }], ['comfy_validate', { path: 'x' }], ['comfy_generate', { path: 'x' }],
-      ['comfy_presets', {}],
+      ['comfy_workflow', { action: 'upload', path: 'x' }],
+      ['comfy_workflow', { action: 'nodes' }],
+      ['comfy_workflow', { action: 'inspect' }],
+      ['comfy_workflow', { action: 'list' }],
+      ['comfy_workflow', { action: 'validate', path: 'x' }],
+      ['comfy_workflow', { action: 'presets' }],
+      ['comfy_generate', { path: 'x' }],
     ] as const) {
       await assert.rejects(h.tools.get(name).execute('id', args, undefined, undefined, ctx), /disabled/);
     }
@@ -85,7 +90,7 @@ test('server workflow tool normalizes listing paths, preserves UI JSON, controls
       return Response.json({ error: { message: `unexpected ${method} ${url}` } }, { status: 500 });
     });
     const ctx = context(cwd);
-    const tool = h.tools.get('comfy_server_workflow');
+    const tool = h.tools.get('comfy_workflow');
     const listResult = await tool.execute('list', { action: 'list' }, undefined, undefined, ctx);
     assert.deepEqual(listResult.details, ['workflows/sub folder/a.json', 'workflows/nested/b.json']);
     const path = (listResult.details as string[])[0]!;
@@ -143,7 +148,7 @@ test('enabled menu disables tools, restart removes them, and explicit enable res
     await mkdir(join(cwd, '.pi'), { recursive: true });
     await writeFile(join(cwd, '.pi/comfyui.json'), JSON.stringify({ enabled: true }));
     t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('offline'); });
-    const first = harness(['read', 'comfy_inspect', 'comfy_generate']);
+    const first = harness(['read', 'comfy_workflow', 'comfy_generate']);
     await first.commands.get('comfy')!.handler('', context(cwd, { choice: 'ComfyUIツールを無効にする' }));
     assert.deepEqual(first.active, ['read']);
     assert.equal(JSON.parse(await readFile(join(cwd, '.pi/comfyui.json'), 'utf8')).enabled, false);
@@ -155,4 +160,25 @@ test('enabled menu disables tools, restart removes them, and explicit enable res
     assert.deepEqual(restarted.active, ['read', 'bash', ...comfyTools]);
     assert.equal(JSON.parse(await readFile(join(cwd, '.pi/comfyui.json'), 'utf8')).enabled, true);
   } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+test('workflow actions validate required fields and persist local edits without HTTP', async t => {
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'workflow-actions-'));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('unexpected HTTP request'); });
+  const tool = harness().tools.get('comfy_workflow');
+  const run = (action: string, args: object = {}) =>
+    tool.execute('id', { action, ...args }, undefined, undefined, context(cwd));
+  for (const action of ['upload', 'inspect', 'create', 'patch', 'get', 'save', 'validate']) {
+    await assert.rejects(run(action), /path is required/);
+  }
+  const path = 'workflow.json';
+  await assert.rejects(run('unknown', { path }), /Unknown comfy_workflow action/);
+  await assert.rejects(run('create', { path }), /workflow is required/);
+  await assert.rejects(run('save', { path }), /workflow is required/);
+  await assert.rejects(run('patch', { path, patches: [] }), /patches is required/);
+  await run('create', { path, workflow: { '1': { class_type: 'Fixture', inputs: { prompt: 'before' } } } });
+  await run('patch', { path, patches: [{ op: 'setInput', nodeId: '1', input: 'prompt', value: 'after' }] });
+  assert.equal((await run('inspect', { path })).details.nodeCount, 1);
+  assert.equal(JSON.parse(await readFile(join(cwd, path), 'utf8'))['1'].inputs.prompt, 'after');
 });

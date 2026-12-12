@@ -13,7 +13,7 @@ import type { Workflow } from './types.js';
 type ExtensionContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
 const text = (value: unknown): { content: ExtensionContent[]; details: unknown; terminate?: boolean } => ({ content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }], details: value });
 const TERMINAL = new Set(['complete', 'failed', 'cancelled']);
-const COMFY_TOOLS = ['comfy_upload', 'comfy_inspect', 'comfy_workflow', 'comfy_server_workflow', 'comfy_validate', 'comfy_presets', 'comfy_generate'] as const;
+const COMFY_TOOLS = ['comfy_workflow', 'comfy_generate'] as const;
 interface LocalRun { version: 1; id: string; startedAt: number; downloaded: Record<string, string> }
 interface Runtime { manager: ManagerClient; comfy: ComfyClient }
 interface SetupContext extends AuthContext { cwd: string; model?: { id?: string }; hasUI?: boolean; isIdle(): boolean; ui: { input(prompt: string, value: string): Promise<string | undefined>; notify(message: string, level?: string): void; setStatus?(key: string, value: string | undefined): void } }
@@ -74,100 +74,99 @@ export default function extension(pi: ExtensionAPI): void {
   };
 
   pi.registerTool({
-    name: 'comfy_upload', label: 'Upload ComfyUI input', executionMode: 'sequential',
-    description: 'Upload a project-local input file through the VRAM manager. Use the returned name and subfolder in workflow inputs.',
-    parameters: Type.Object({ path: Type.String() }),
-    async execute(_id, args, _signal, _update, ctx) {
-      requireEnabled(ctx.cwd);
-      const client = await refreshAuth(ctx, ctx.cwd);
-      return text(await client.comfy.uploadInput(await projectFile(ctx.cwd, args.path)));
-    },
-  });
-  pi.registerTool({
-    name: 'comfy_inspect', label: 'Inspect ComfyUI',
-    description: 'List available ComfyUI node classes, or inspect one class and its inputs/model choices.',
-    parameters: Type.Object({ nodeClass: Type.Optional(Type.String()) }),
-    async execute(_id, args, _signal, _update, ctx) {
-      requireEnabled(ctx.cwd);
-      const info = await (await refreshAuth(ctx, ctx.cwd)).comfy.objectInfo();
-      if (args.nodeClass) {
-        if (!Object.hasOwn(info, args.nodeClass)) throw new Error(`Unknown node class: ${args.nodeClass}`);
-        return text(info[args.nodeClass]);
-      }
-      return text({ classes: Object.keys(info).sort(), hint: 'Pass nodeClass to inspect inputs, outputs and model choices.' });
-    },
-  });
-  pi.registerTool({
-    name: 'comfy_workflow', label: 'Edit ComfyUI workflow', executionMode: 'sequential',
-    description: 'Inspect, create, or patch a project-local API-format workflow JSON. Patch operations: setInput(nodeId,input,value), addNode(nodeId,node), removeNode(nodeId,disconnect?), connect(sourceNodeId,outputIndex,targetNodeId,input), disconnect(targetNodeId,input).',
+    name: 'comfy_workflow', label: 'Work with ComfyUI workflows', executionMode: 'sequential',
+    description: 'Project files: upload(path), inspect(path), create(path,workflow), patch(path,patches), validate(path) against live nodes. Use API JSON. Patch objects by op: setInput(nodeId,input,value), addNode(nodeId,node), removeNode(nodeId,disconnect?), connect(sourceNodeId,outputIndex,targetNodeId,input), disconnect(targetNodeId,input). Server JSON (UI preserved): list, get(path), save(path,workflow,overwrite?) under workflows/. Use overwrite=true to replace. nodes(nodeClass?) lists classes or shows specs. presets lists named inputs.',
     parameters: Type.Object({
-      action: Type.Union([Type.Literal('inspect'), Type.Literal('create'), Type.Literal('patch')]),
-      path: Type.String(), workflow: Type.Optional(Type.Unknown()), patches: Type.Optional(Type.Array(Type.Unknown())),
+      action: Type.Union([
+        Type.Literal('upload'), Type.Literal('nodes'), Type.Literal('inspect'), Type.Literal('create'),
+        Type.Literal('patch'), Type.Literal('list'), Type.Literal('get'), Type.Literal('save'),
+        Type.Literal('validate'), Type.Literal('presets'),
+      ]),
+      path: Type.Optional(Type.String()),
+      workflow: Type.Optional(Type.Unknown()),
+      patches: Type.Optional(Type.Array(Type.Unknown())),
+      nodeClass: Type.Optional(Type.String()),
+      overwrite: Type.Optional(Type.Boolean()),
     }),
     async execute(_id, args, _signal, _update, ctx) {
       requireEnabled(ctx.cwd);
-      if (args.action === 'inspect') return text(summarizeApiWorkflow(await readProjectJson(ctx.cwd, args.path)));
-      let workflow: unknown = args.workflow;
-      if (args.action === 'patch') {
-        if (!args.patches?.length) throw new Error('patches is required for patch');
-        workflow = applyWorkflowPatch(await readProjectJson(ctx.cwd, args.path), args.patches as WorkflowPatch[]);
+      const needPath = (): string => {
+        if (typeof args.path !== 'string' || !args.path.trim()) throw new Error(`path is required for ${args.action}`);
+        return args.path;
+      };
+      switch (args.action) {
+        case 'upload': {
+          const path = needPath();
+          const { comfy } = await refreshAuth(ctx, ctx.cwd);
+          return text(await comfy.uploadInput(await projectFile(ctx.cwd, path)));
+        }
+        case 'nodes': {
+          const info = await (await refreshAuth(ctx, ctx.cwd)).comfy.objectInfo();
+          if (args.nodeClass !== undefined) {
+            if (typeof args.nodeClass !== 'string' || !args.nodeClass.trim()) throw new Error('nodeClass must be a non-empty string');
+            if (!Object.hasOwn(info, args.nodeClass)) throw new Error(`Unknown node class: ${args.nodeClass}`);
+            return text(info[args.nodeClass]);
+          }
+          return text({ classes: Object.keys(info).sort(), hint: 'Pass nodeClass to inspect inputs, outputs and model choices.' });
+        }
+        case 'inspect':
+          return text(summarizeApiWorkflow(await readProjectJson(ctx.cwd, needPath())));
+        case 'create':
+        case 'patch': {
+          const pathArg = needPath();
+          let workflow = args.workflow;
+          if (args.action === 'patch') {
+            if (!Array.isArray(args.patches) || !args.patches.length) throw new Error('patches is required for patch');
+            workflow = applyWorkflowPatch(await readProjectJson(ctx.cwd, pathArg), args.patches as WorkflowPatch[]);
+          } else if (workflow === undefined) {
+            throw new Error('workflow is required for create');
+          }
+          const check = validateApiWorkflow(workflow);
+          if (!check.valid) throw new Error(JSON.stringify(check.errors));
+          const path = await writeProjectJson(ctx.cwd, pathArg, workflow);
+          return text({ path, summary: summarizeApiWorkflow(workflow), validation: 'Structure checked; use action validate to check live node definitions before generating.' });
+        }
+        case 'list': {
+          const { manager } = await refreshAuth(ctx, ctx.cwd);
+          return text(await manager.listWorkflows());
+        }
+        case 'get': {
+          const path = needPath();
+          const { manager } = await refreshAuth(ctx, ctx.cwd);
+          return text(await manager.getWorkflow(path));
+        }
+        case 'save': {
+          const path = needPath();
+          if (args.workflow === undefined) throw new Error('workflow is required for save');
+          if (args.overwrite !== undefined && typeof args.overwrite !== 'boolean') throw new Error('overwrite must be a boolean');
+          const { manager } = await refreshAuth(ctx, ctx.cwd);
+          return text(await manager.saveWorkflow(path, args.workflow, args.overwrite ?? false));
+        }
+        case 'validate': {
+          const path = needPath();
+          const { comfy } = await refreshAuth(ctx, ctx.cwd);
+          return text(validateApiWorkflow(await readProjectJson(ctx.cwd, path), await comfy.objectInfo()));
+        }
+        case 'presets':
+          return text(await listComfyPresets(ctx.cwd));
+        default:
+          throw new Error(`Unknown comfy_workflow action: ${String(args.action)}`);
       }
-      const check = validateApiWorkflow(workflow);
-      if (!check.valid) throw new Error(JSON.stringify(check.errors));
-      const path = await writeProjectJson(ctx.cwd, args.path, workflow);
-      return text({ path, summary: summarizeApiWorkflow(workflow), validation: 'Structure checked; use comfy_validate to check live node definitions before generating.' });
-    },
-  });
-  pi.registerTool({
-    name: 'comfy_server_workflow', label: 'Manage saved ComfyUI workflows', executionMode: 'sequential',
-    description: 'List, retrieve, or save JSON workflow files on the ComfyUI server under its workflows/ directory. The list action returns paths ready to pass directly to get/save (for example workflows/portrait.json). Preserves UI-format workflow JSON without converting it to the API format required for generation. Saving an existing file requires overwrite=true.',
-    parameters: Type.Object({
-      action: Type.Union([Type.Literal('list'), Type.Literal('get'), Type.Literal('save')]),
-      path: Type.Optional(Type.String()), workflow: Type.Optional(Type.Unknown()), overwrite: Type.Optional(Type.Boolean()),
-    }),
-    async execute(_id, args, _signal, _update, ctx) {
-      requireEnabled(ctx.cwd);
-      const { manager } = await refreshAuth(ctx, ctx.cwd);
-      if (args.action === 'list') return text(await manager.listWorkflows());
-      if (!args.path) throw new Error('path is required for get and save; use a path under workflows/ ending in .json');
-      if (args.action === 'get') return text(await manager.getWorkflow(args.path));
-      if (args.workflow === undefined) throw new Error('workflow is required for save');
-      return text(await manager.saveWorkflow(args.path, args.workflow, args.overwrite ?? false));
-    },
-  });
-  pi.registerTool({
-    name: 'comfy_validate', label: 'Validate ComfyUI workflow',
-    description: 'Validate an API-format workflow against live ComfyUI node definitions and model choices.',
-    parameters: Type.Object({ path: Type.String() }),
-    async execute(_id, args, _signal, _update, ctx) {
-      requireEnabled(ctx.cwd);
-      return text(validateApiWorkflow(await readProjectJson(ctx.cwd, args.path), await (await refreshAuth(ctx, ctx.cwd)).comfy.objectInfo()));
-    },
-  });
-  pi.registerTool({
-    name: 'comfy_presets', label: 'List ComfyUI workflow presets',
-    description: 'List project-local ComfyUI workflow presets and their named inputs. Pass a preset name and optional inputs to comfy_generate.',
-    parameters: Type.Object({}),
-    async execute(_id, _args, _signal, _update, ctx) {
-      requireEnabled(ctx.cwd);
-      return text(await listComfyPresets(ctx.cwd));
     },
   });
   pi.registerTool({
     name: 'comfy_generate', label: 'Generate with ComfyUI', executionMode: 'sequential',
-    description: 'Generate from a named project preset or one or more prepared API workflows through the VRAM manager. Waits for completion and downloads output to the project. Interrupting the wait leaves the host job running. Continue from /comfy.',
+    description: 'Generate via VRAM manager using preset (+ inputs), API workflow path, or paths. Waits and downloads outputs. Interrupting leaves the job running. Resume via /comfy.',
     promptGuidelines: [
-      'Prefer a suitable preset from comfy_presets for routine generation. For custom workflows, inspect node definitions and validate the workflow first.',
-      'Use exact installed model filenames and prepare inputs before generation.',
-      'Request a preview when the user wants to see the image in chat or when you need to review it. Output files are saved either way.',
-      'Do not call ComfyUI or llama-server endpoints directly.',
+      'Prefer comfy_workflow presets. For custom workflows use nodes, exact installed model filenames and validate before generating.',
+      'Use preview for visual review. Do not call ComfyUI or llama-server directly.',
     ],
     parameters: Type.Object({
       path: Type.Optional(Type.String()),
       paths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 32 })),
       preset: Type.Optional(Type.String()),
       inputs: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
-      preview: Type.Optional(Type.Boolean({ description: 'Attach one supported project-local output image up to 1 MiB. Output files are saved either way.' })),
+      preview: Type.Optional(Type.Boolean({ description: 'Attach one saved image up to 1 MiB.' })),
     }),
     async execute(toolCallId, args, signal, onUpdate, ctx) {
       requireEnabled(ctx.cwd);
