@@ -8,12 +8,13 @@ import { projectFile, readProjectJson, writeProjectJson } from './files.js';
 import { applyWorkflowPatch, summarizeApiWorkflow, validateApiWorkflow, type WorkflowPatch } from './workflow.js';
 import { listComfyPresets, prepareComfyPreset } from './presets.js';
 import { readProjectImagePreview } from './extension-preview.js';
+import { validateLoraDownloadUrl } from './lora.js';
 import type { Workflow } from './types.js';
 
 type ExtensionContent = { type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string };
 const text = (value: unknown): { content: ExtensionContent[]; details: unknown; terminate?: boolean } => ({ content: [{ type: 'text' as const, text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }], details: value });
 const TERMINAL = new Set(['complete', 'failed', 'cancelled']);
-const COMFY_TOOLS = ['comfy_workflow', 'comfy_generate'] as const;
+const COMFY_TOOLS = ['comfy_workflow', 'comfy_generate', 'comfy_model'] as const;
 interface LocalRun { version: 1; id: string; startedAt: number; downloaded: Record<string, string> }
 interface Runtime { manager: ManagerClient; comfy: ComfyClient }
 interface SetupContext extends AuthContext { cwd: string; model?: { id?: string }; hasUI?: boolean; isIdle(): boolean; ui: { input(prompt: string, value: string): Promise<string | undefined>; notify(message: string, level?: string): void; setStatus?(key: string, value: string | undefined): void } }
@@ -245,6 +246,42 @@ export default function extension(pi: ExtensionAPI): void {
         ctx.abort();
         return { ...text({ id, state: 'recovery_required', error: errorMessage(error), message: '状態が確定できません。/comfy メニューから待機・復旧を続けてください。' }), terminate: true };
       }
+    },
+  });
+
+  pi.registerTool({
+    name: 'comfy_model', label: 'Manage ComfyUI LoRAs', executionMode: 'sequential',
+    description: 'LoRA only. list reads installed LoRA filenames from ComfyUI LoraLoader. download requires an exact public Hugging Face resolve URL or Civitai api/download/models URL explicitly supplied by the user; the VRAM manager downloads it into the LoRA directory.',
+    parameters: Type.Object({
+      action: Type.Union([Type.Literal('list'), Type.Literal('download')]),
+      url: Type.Optional(Type.String()),
+    }),
+    async execute(_id, args, signal, _update, ctx) {
+      requireEnabled(ctx.cwd);
+      if (args.action === 'list') {
+        if (args.url !== undefined) throw new Error('url is only valid for download');
+        const { comfy } = await refreshAuth(ctx, ctx.cwd);
+        const info = await comfy.objectInfo();
+        const loader = info.LoraLoader;
+        if (!loader || typeof loader !== 'object' || Array.isArray(loader)) {
+          throw new Error('ComfyUI /object_info does not contain the LoraLoader node');
+        }
+        const inputs = (loader as Record<string, unknown>).input;
+        const required = inputs && typeof inputs === 'object' && !Array.isArray(inputs)
+          ? (inputs as Record<string, unknown>).required : undefined;
+        const loraName = required && typeof required === 'object' && !Array.isArray(required)
+          ? (required as Record<string, unknown>).lora_name : undefined;
+        const choices = Array.isArray(loraName) && Array.isArray(loraName[0]) ? loraName[0] : undefined;
+        if (!choices || choices.some((item) => typeof item !== 'string')) {
+          throw new Error('ComfyUI LoraLoader metadata does not contain a valid lora_name list');
+        }
+        return text({ loras: [...new Set(choices as string[])].sort() });
+      }
+      if (args.action !== 'download') throw new Error(`Unknown comfy_model action: ${String(args.action)}`);
+      if (typeof args.url !== 'string' || !args.url.trim()) throw new Error('url is required for download');
+      const url = validateLoraDownloadUrl(args.url.trim());
+      const { manager } = await refreshAuth(ctx, ctx.cwd);
+      return text(await manager.downloadLora(url, signal));
     },
   });
 

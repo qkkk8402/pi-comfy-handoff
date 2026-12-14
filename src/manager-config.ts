@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 import type { ManagerConfig } from './types.js';
 
@@ -18,6 +19,14 @@ function endpoint(value: unknown, fallback: string, name: string): string {
     throw new Error(`${name} must be an HTTP(S) URL without credentials, query, or fragment`);
   }
   return url.toString().replace(/\/+$/, '');
+}
+
+export function loopbackHost(host: string): boolean {
+  const value = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (value === 'localhost' || value.endsWith('.localhost')) return true;
+  if (isIP(value) === 4) return value.split('.')[0] === '127';
+  if (isIP(value) === 6) return value === '::1' || value.startsWith('::ffff:127.');
+  return false;
 }
 
 export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.cwd(), env: NodeJS.ProcessEnv = process.env): ManagerConfig {
@@ -44,6 +53,12 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
   if (typeof tokenEnv !== 'string' || !tokenEnv.trim()) throw new Error('tokenEnv must be a nonempty environment variable name');
   const token = env[tokenEnv] || undefined;
   if (token !== undefined && token.length < 16) throw new Error(`${tokenEnv} must contain at least 16 characters`);
+  const loraDirectory = raw.loraDirectory;
+  if (loraDirectory !== undefined && (typeof loraDirectory !== 'string' || !loraDirectory.trim())) {
+    throw new Error('loraDirectory must be a nonempty directory path');
+  }
+  const loraDownloadsEnabled = raw.loraDownloadsEnabled === undefined ? true : raw.loraDownloadsEnabled;
+  if (typeof loraDownloadsEnabled !== 'boolean') throw new Error('loraDownloadsEnabled must be a boolean');
   const gpu = raw.gpu;
   if (gpu !== undefined && (typeof gpu !== 'string' || !gpu.trim())) throw new Error('gpu must be a device selector string');
   return {
@@ -58,6 +73,9 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
     comfyuiUrl: endpoint(raw.comfyuiUrl, 'http://127.0.0.1:8188', 'comfyuiUrl'),
     llamaServerUrl: endpoint(raw.llamaServerUrl, 'http://127.0.0.1:8080', 'llamaServerUrl'),
     stateDir: resolve(cwd, typeof raw.stateDir === 'string' ? raw.stateDir : './.pi-comfy-manager'),
+    loraDirectory: loraDirectory ? resolve(cwd, loraDirectory) : undefined,
+    loraDownloadsEnabled,
+    loraMaxBytes: positiveInteger(raw.loraMaxBytes, 1024 ** 3, 'loraMaxBytes'),
     gpu: gpu as string | undefined,
     minFreeMiB,
     generationMinFreeMiB,
@@ -101,6 +119,8 @@ const cliOptions: Record<string, { key: string; type: 'string' | 'number' }> = {
   '--llm-backend': { key: 'llmBackend', type: 'string' },
   '--comfy-url': { key: 'comfyuiUrl', type: 'string' },
   '--state-dir': { key: 'stateDir', type: 'string' },
+  '--lora-directory': { key: 'loraDirectory', type: 'string' },
+  '--lora-max-bytes': { key: 'loraMaxBytes', type: 'number' },
   '--gpu': { key: 'gpu', type: 'string' },
   '--min-free-mib': { key: 'minFreeMiB', type: 'number' },
   '--generation-min-free-mib': { key: 'generationMinFreeMiB', type: 'number' },

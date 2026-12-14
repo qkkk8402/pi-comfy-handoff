@@ -11,6 +11,10 @@
 | VRAM監視 | AMD sysfs / NVIDIA nvidia-smiによるホスト実測、未対応時のComfyUI統計 |
 | llama-server / ComfyUI | 別途起動されたGPU処理サーバー |
 
+## LoRAの追加
+
+Piの `comfy_model` は `list` でComfyUIの `LoraLoader` が受け付ける名前を取得する。`download` では管理プロセスの `POST /models/lora/download` に公開URLだけを渡す。ダウンロードは既定で有効とし、GPUホストの `loraDownloadsEnabled: false` で停止する。ループバック以外での待ち受けにはダウンロード時に認証を必須とする。保存先には `loraDirectory` を優先し、省略時はローカルのComfyUIが返す先頭のLoRAディレクトリを使う。保存先を特定できない場合はダウンロードを開始しない。管理プロセスは取得元とリダイレクト先、受信サイズ、ファイルのヘッダーを確認し、同名ファイルを上書きせずに配置する。ファイルの取得はGPUを使用せず、推論と生成の排他制御から独立している。
+
 ## 生成と推論の排他
 
 生成を受理した時点で新しい推論を止める。実行中の推論の上流処理が終わるまで待ち、LLMをアンロードして生成へ進む。Piとの接続切断だけで上流処理の終了とは判断しない。

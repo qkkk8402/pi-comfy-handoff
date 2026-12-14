@@ -117,6 +117,18 @@ export class ManagerClient {
     });
   }
 
+  async downloadLora(url: string, signal?: AbortSignal): Promise<{ filename: string; bytes: number }> {
+    const value = await this.json('/models/lora/download', {
+      method: 'POST', body: JSON.stringify({ url }), signal,
+    }, Math.max(this.config.timeouts.requestMs, 11 * 60_000));
+    if (!value || typeof value !== 'object' || Array.isArray(value) ||
+        typeof value.filename !== 'string' || !value.filename ||
+        typeof value.bytes !== 'number' || !Number.isSafeInteger(value.bytes) || value.bytes < 0) {
+      throw new Error('VRAM manager /models/lora/download returned an invalid response');
+    }
+    return { filename: value.filename, bytes: value.bytes };
+  }
+
   async statePath(): Promise<string> {
     const path = join(this.config.stateDir, 'manager-run.json');
     await mkdir(dirname(path), { recursive: true });
@@ -141,10 +153,10 @@ export class ManagerClient {
     await unlink(path).catch(error => { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; });
   }
 
-  private async json(path: string, init: RequestInit = {}): Promise<any> {
+  private async json(path: string, init: RequestInit = {}, timeoutMs = this.config.timeouts.requestMs): Promise<any> {
     const controller = new AbortController();
     let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, this.config.timeouts.requestMs);
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs);
     const headers = new Headers(init.headers);
     headers.set('accept', 'application/json');
     if (init.body && !headers.has('content-type') && typeof init.body === 'string') headers.set('content-type', 'application/json');
@@ -165,7 +177,7 @@ export class ManagerClient {
       return value;
     } catch (error) {
       if (external?.aborted) throw external.reason ?? error;
-      if (timedOut) throw new ManagerConnectionError(`Request to VRAM manager at ${endpointLabel(this.baseUrl, path)} timed out after ${this.config.timeouts.requestMs}ms. Check manager availability and network latency.`);
+      if (timedOut) throw new ManagerConnectionError(`Request to VRAM manager at ${endpointLabel(this.baseUrl, path)} timed out after ${timeoutMs}ms. Check manager availability and network latency.`);
       if (!(error instanceof ManagerHttpError) && error instanceof TypeError) {
         const detail = error.message.slice(0, 300);
         const code = (error as TypeError & { cause?: NodeJS.ErrnoException }).cause?.code;

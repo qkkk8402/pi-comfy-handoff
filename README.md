@@ -39,7 +39,7 @@ npm run manager -- --host 127.0.0.1 --port 8090 \
 ```
 
 すべてのオプションは`npm run manager -- --help`で確認できます。起動オプションはJSON設定より優先され、JSON設定は既定値より優先されます。JSONを使う場合は`--config manager.json`を指定します。
-別ホストからPiを接続する場合は`--host`に公開するインターフェースを指定します。認証トークンは省略できます。
+別ホストからPiを接続する場合は`--host`に公開するインターフェースを指定します。ループバック以外で待ち受ける場合、認証トークンを設定しないとLoRAのダウンロードだけが拒否されます。
 
 ```json
 {
@@ -59,7 +59,7 @@ AMDではGPU指定に`"gpu": "card1"`、NVIDIAではインデックスやUUIDを
 
 値はMiB単位です。実際に使うワークフローとLLMの単独実行時の計測を目安に設定してください。指定を省略した方向では、従来どおり空き容量の観測が安定するまで待ちます。
 
-`COMFY_MANAGER_TOKEN`を設定すると、管理プロセスへの接続にBearer認証を要求します。Piから接続する場合は、Piの`/login llama.cpp`に管理プロセス用のトークンをAPIキーとして入力してください。トークンを使わない場合はAPIキーを空欄にします。環境変数が未設定または空の場合は認証なしで接続できます。外部ネットワークに公開する場合は、認証トークンの設定やファイアウォールなどでアクセスを制限してください。別ホストから接続する場合のネットワーク準備は利用環境側で行います。
+`COMFY_MANAGER_TOKEN`を設定すると、管理プロセスへの接続にBearer認証を要求します。Piから接続する場合は、Piの`/login llama.cpp`に管理プロセス用のトークンをAPIキーとして入力してください。トークンを使わない場合はAPIキーを空欄にします。通常は環境変数が未設定または空の場合、認証なしで接続できます。外部ネットワークに公開する場合は、認証トークンの設定やファイアウォールなどでアクセスを制限してください。別ホストから接続する場合のネットワーク準備は利用環境側で行います。
 
 llama-serverやComfyUI自身に認証を設定した場合、ホスト側の`LLAMA_API_KEY`・`COMFYUI_API_KEY`にそれぞれ設定します。
 
@@ -161,7 +161,50 @@ Pi拡張はワークフロー操作を`comfy_workflow`にまとめています�
 
 従来の`comfy_upload`、`comfy_inspect`、`comfy_server_workflow`、`comfy_validate`、`comfy_presets`は`comfy_workflow`へ移行しました。たとえばアップロードは`{"action":"upload","path":"inputs/photo.png"}`、ノード仕様の取得は`{"action":"nodes","nodeClass":"KSampler"}`、プリセット一覧は`{"action":"presets"}`です。旧ツール名ではなく、`action`と必要な引数を指定してください。`comfy_generate`は従来どおり生成に使います。
 
-ComfyUI画面のキャンバス形式との同期や、モデルのダウンロードは対象外です。
+ComfyUI画面のキャンバス形式との同期は対象外です。
+
+### LoRAを追加する
+
+Piの `comfy_model` で、ComfyUIが認識しているLoRAの一覧を確認できます。ダウンロードが無効でも一覧は取得できます。
+
+```json
+{ "action": "list" }
+```
+
+ダウンロードは既定で有効です。標準のローカル構成では設定は不要です。ダウンロード時に管理プロセスがComfyUIに問い合わせ、登録されている先頭のLoRAディレクトリを保存先にします。
+
+無効にするにはGPUホストの `manager.json` に次の設定を追加し、管理プロセスを再起動します。保存先を指定済みでも無効化が優先されます。
+
+```json
+{ "loraDownloadsEnabled": false }
+```
+
+保存先を変更する場合や、自動検出できない場合は `loraDirectory` を指定してください。自動検出はComfyUIの接続先がループバックで、管理プロセスから同じディレクトリを参照できる場合に使えます。保存先には管理プロセスの書き込み権限が必要です。
+
+```json
+{
+  "loraDirectory": "/path/to/ComfyUI/models/loras",
+  "loraMaxBytes": 1073741824
+}
+```
+
+`npm run manager -- --config manager.json` で起動します。ループバック以外で待ち受ける場合は、管理プロセスに16文字以上の `COMFY_MANAGER_TOKEN` を設定し、Piにも同じトークンを設定してください。
+
+Piに「このURLのLoRAを追加して」と依頼します。次の例のURLは公開ファイルのダウンロードURLに置き換えてください。
+
+```json
+{ "action": "download", "url": "https://huggingface.co/owner/repo/resolve/main/example.safetensors" }
+```
+
+CivitaiではモデルのバージョンIDを使います。
+
+```json
+{ "action": "download", "url": "https://civitai.com/api/download/models/123456" }
+```
+
+- ログイン不要のHugging FaceとCivitaiのLoRA（`.safetensors`）に対応します。配布ページのURLやトークン付きURLは使わないでください。
+- `loraMaxBytes` は1ファイルの上限です。省略時は1 GiBです。ディスクの合計使用量には上限を設けていません。
+- 管理プロセスがGPUホストへ直接保存します。同名ファイルは上書きしません。取得後は `list` で名前を確認し、ワークフローの `LoraLoader` に指定してください。ダウンロードだけで生成設定は変わりません。
 
 ### 定番ワークフローをプリセットとして使う
 

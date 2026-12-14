@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadManagerConfig, parseManagerArgs, parseManagerConfig } from '../src/manager-config.js';
+import { loopbackHost } from '../src/manager-config.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -13,18 +14,35 @@ test('manager defaults to loopback and disables unbounded LLM autoload behavior'
   assert.equal(config.stateDir, '/host/.pi-comfy-manager');
   assert.equal(config.logLevel, 'info');
   assert.equal(config.generationMinFreeMiB, undefined);
+  assert.equal(config.loraDirectory, undefined);
+  assert.equal(config.loraMaxBytes, 1024 ** 3);
+  assert.equal(config.loraDownloadsEnabled, true);
   assert.equal(parseManagerConfig({ logLevel: 'debug' }).logLevel, 'debug');
   assert.throws(() => parseManagerConfig({ logLevel: 'trace' }), /logLevel/);
   assert.throws(() => parseManagerConfig({ logLevel: ['info'] }), /logLevel/);
   assert.equal(config.timeouts.generationMs, 0);
 });
 
-test('manager config validates endpoints, VRAM and optional remote bind authentication', () => {
+test('manager config validates endpoints, VRAM and LoRA download settings', () => {
   assert.throws(() => parseManagerConfig({ comfyuiUrl: 'file:///bad' }), /HTTP/);
   assert.throws(() => parseManagerConfig({ minFreeMiB: -1 }), /minFreeMiB/);
   assert.throws(() => parseManagerConfig({ generationMinFreeMiB: -1 }), /generationMinFreeMiB/);
   assert.throws(() => parseManagerConfig({ generationMinFreeMiB: 1.5 }), /generationMinFreeMiB/);
   assert.equal(parseManagerConfig({ generationMinFreeMiB: 0 }).generationMinFreeMiB, 0);
+  assert.equal(parseManagerConfig({ loraDirectory: './models/lora' }, '/host').loraDirectory, '/host/models/lora');
+  assert.equal(parseManagerConfig({ loraMaxBytes: 2048 }).loraMaxBytes, 2048);
+  assert.equal(parseManagerConfig({ loraDownloadsEnabled: false }).loraDownloadsEnabled, false);
+  assert.throws(() => parseManagerConfig({ loraDownloadsEnabled: 'false' }), /loraDownloadsEnabled/);
+  assert.throws(() => parseManagerConfig({ loraDownloadsEnabled: null }), /loraDownloadsEnabled/);
+  assert.throws(() => parseManagerConfig({ loraDirectory: '' }), /loraDirectory/);
+  assert.throws(() => parseManagerConfig({ loraMaxBytes: 0 }), /loraMaxBytes/);
+  assert.equal(parseManagerConfig({ listenHost: '0.0.0.0', loraDirectory: './lora' }).loraDownloadsEnabled, true);
+  assert.equal(parseManagerConfig({ listenHost: '0.0.0.0', loraDirectory: './lora' }, '/', { COMFY_MANAGER_TOKEN: '0123456789abcdef' }).token, '0123456789abcdef');
+  assert.equal(loopbackHost('127.0.0.1'), true);
+  assert.equal(loopbackHost('localhost'), true);
+  assert.equal(loopbackHost('::1'), true);
+  assert.equal(loopbackHost('0.0.0.0'), false);
+  assert.equal(loopbackHost('192.168.1.2'), false);
   assert.equal(parseManagerConfig({ listenHost: '0.0.0.0' }).token, undefined);
   assert.throws(() => parseManagerConfig({ listenHost: '0.0.0.0' }, '/', { COMFY_MANAGER_TOKEN: 'short' }), /16 characters/);
   assert.equal(parseManagerConfig({ listenHost: '0.0.0.0' }, '/', { COMFY_MANAGER_TOKEN: '' }).token, undefined);
@@ -39,7 +57,7 @@ test('manager CLI options override JSON while preserving unoverridden values', (
   try {
     const file = join(dir, 'manager.json');
     writeFileSync(file, JSON.stringify({ listenHost: '0.0.0.0', listenPort: 9000, minFreeMiB: 300, generationMinFreeMiB: 9000, timeouts: { requestMs: 5000, modelMs: 6000 } }));
-    const args = parseManagerArgs(['--config', file, '--host', '127.0.0.1', '--port', '8091', '--poll-ms', '250', '--generation-min-free-mib', '12000', '--log-level', 'debug']);
+    const args = parseManagerArgs(['--config', file, '--host', '127.0.0.1', '--port', '8091', '--poll-ms', '250', '--generation-min-free-mib', '12000', '--lora-directory', './loras', '--lora-max-bytes', '4096', '--log-level', 'debug']);
     const config = loadManagerConfig(args.configFile, dir, args.overrides);
     assert.equal(config.listenHost, '127.0.0.1');
     assert.equal(config.listenPort, 8091);
@@ -49,6 +67,8 @@ test('manager CLI options override JSON while preserving unoverridden values', (
     assert.equal(config.timeouts.modelMs, 6000);
     assert.equal(config.timeouts.pollMs, 250);
     assert.equal(config.logLevel, 'debug');
+    assert.equal(config.loraDirectory, join(dir, 'loras'));
+    assert.equal(config.loraMaxBytes, 4096);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

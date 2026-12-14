@@ -33,5 +33,8 @@ export interface ManagerConfig extends HostConfig {
   gpu?: string;
   token?: string;
   logLevel?: 'silent' | 'error' | 'info' | 'debug';
+  loraDownloadsEnabled: boolean;
+  loraDirectory?: string;
+  loraMaxBytes: number;
 }
 export class OutcomeUnknown extends Error { override name = 'OutcomeUnknown'; }

@@ -5,8 +5,10 @@ import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ComfyClient } from './comfy.js';
-import { loadManagerConfig, parseManagerArgs } from './manager-config.js';
+import { loadManagerConfig, loopbackHost, parseManagerArgs } from './manager-config.js';
 import { LlamaRouterClient } from './llama.js';
+import { downloadLora, LoraDownloadError } from './lora.js';
+import { discoverLoraDirectory } from './lora-directory.js';
 import { Runner, type RunState } from './runner.js';
 import { createStrataEngineDeathObserver } from './strata-recovery.js';
 import { errorCode, ManagerLogger, safeEndpoint, type LogSink } from './logger.js';
@@ -32,6 +34,7 @@ export interface ManagerDependencies {
   llama?: LlamaRouterClient & LlamaAdapter;
   vram?: VramMonitor;
   fetchImpl?: typeof fetch;
+  downloadLora?: typeof downloadLora;
   verifyAutoload?: boolean;
   logSink?: LogSink;
 }
@@ -167,6 +170,7 @@ function publicState<T extends RunState | { state: 'idle'; phase: 'idle' }>(stat
 
 export function createManager(config: ManagerConfig, dependencies: ManagerDependencies = {}): ManagerServer {
   const fetchImpl = dependencies.fetchImpl ?? fetch;
+  const downloadLoraFile = dependencies.downloadLora ?? downloadLora;
   const strata = config.llmBackend === 'strata';
   const logger = new ManagerLogger(config.logLevel ?? 'info', dependencies.logSink);
   const timers = new Set<NodeJS.Timeout>();
@@ -230,6 +234,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   } });
   let acceptingInference = true;
   let inFlight = 0;
+  let loraDownloadActive = false;
   let transition: 'generation' | 'model' | undefined;
   const getTransition = (): 'generation' | 'model' | undefined => transition;
   let modelOperationState: ModelOperation | undefined;
@@ -504,6 +509,54 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       if (path === '/health' && req.method === 'GET') { sendJson(res, ready ? 200 : 503, { ready }); return; }
       if (path === '/status' && req.method === 'GET') { sendJson(res, 200, await stateWithMetrics(url.searchParams.get('operationId') ?? undefined)); return; }
 
+      if (path === '/models/lora/download' && req.method === 'POST') {
+        if (!config.loraDownloadsEnabled) { sendError(res, 404, 'LoRA downloads are disabled'); return; }
+        if (!loopbackHost(config.listenHost) && !config.token) {
+          sendError(res, 403, 'LoRA downloads require a manager token on a non-loopback host'); return;
+        }
+        if (req.headers.origin !== undefined) { sendError(res, 403, 'Origin requests are not allowed'); return; }
+        if (!/^application\/json(?:\s*;|\s*$)/i.test(req.headers['content-type'] ?? '')) {
+          sendError(res, 415, 'Content-Type must be application/json'); return;
+        }
+        if (loraDownloadActive) { sendError(res, 409, 'A LoRA download is already in progress'); return; }
+        loraDownloadActive = true;
+        try {
+          let body: unknown;
+          try { body = await readJson(req); }
+          catch (error) {
+            if (error instanceof Error && error.message.includes('10 MiB')) throw new HttpError(413, error.message);
+            throw new HttpError(400, 'Request body must be valid JSON');
+          }
+          if (!record(body) || typeof body.url !== 'string' || !body.url.trim()) {
+            sendError(res, 400, 'url is required'); return;
+          }
+          let directory = config.loraDirectory;
+          if (!directory) {
+            try { directory = await discoverLoraDirectory(config, fetchImpl); }
+            catch (error) {
+              logger.log('error', `LoRA directory discovery failed: ${errorCode(error)}`);
+              sendError(res, 503, 'Could not find the ComfyUI LoRA directory. Set loraDirectory in manager config.'); return;
+            }
+          }
+          const result = await downloadLoraFile(body.url, directory, config.loraMaxBytes);
+          sendJson(res, 200, result);
+        } catch (error) {
+          if (error instanceof HttpError) throw error;
+          if (error instanceof LoraDownloadError) {
+            const status: Record<LoraDownloadError['code'], number> = {
+              invalid_url: 400, unsupported_source: 400, unsafe_redirect: 400, not_public: 400,
+              not_found: 404, too_large: 413, invalid_file: 422, file_exists: 409,
+              timeout: 504, upstream: 502, io: 500,
+            };
+            sendError(res, status[error.code], error.message);
+          } else {
+            logger.log('error', `LoRA download failed: ${errorCode(error)}`);
+            sendError(res, 500, 'LoRA download failed');
+          }
+        } finally { loraDownloadActive = false; }
+        return;
+      }
+
       if (path === '/workflows' && req.method === 'GET') {
         if (url.search) { sendError(res, 400, 'Workflow listing does not accept options'); return; }
         await forward(req, res, config.comfyuiUrl, '/userdata?dir=workflows&recurse=true'); return;
@@ -744,7 +797,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const server = createServer((req, res) => {
     const startedAt = Date.now();
     const requestedPath = (req.url ?? '/').split('?')[0]!;
-    const safePaths = new Set(['/health', '/status', '/generate', '/cancel', '/recover', '/connect', '/workflows', '/llama/v1/chat/completions', '/llama/v1/completions', '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props', '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view', '/comfy/upload/image']);
+    const safePaths = new Set(['/health', '/status', '/generate', '/cancel', '/recover', '/connect', '/workflows', '/models/lora/download', '/llama/v1/chat/completions', '/llama/v1/completions', '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props', '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view', '/comfy/upload/image']);
     const path = safePaths.has(requestedPath) ? requestedPath : requestedPath.startsWith('/workflows/') ? '/workflows/<file>' : '<unknown>';
     void handler(req, res).finally(() => logger.log('debug', `http ${req.method ?? 'GET'} ${path} status=${res.statusCode} duration=${Date.now() - startedAt}ms`));
   });
@@ -792,7 +845,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
 async function run(): Promise<void> {
   const options = parseManagerArgs(process.argv.slice(2));
   if (options.help) {
-    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llm-backend BACKEND    llama.cpp or strata (default llama.cpp)\n  --llama-url URL           LLM server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
+    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llm-backend BACKEND    llama.cpp or strata (default llama.cpp)\n  --llama-url URL           LLM server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --lora-directory DIR      Save LoRA downloads into DIR (auto-detected by default)\n  --lora-max-bytes BYTES    Maximum LoRA download size (default 1073741824)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nLoRA downloads are enabled by default; set loraDownloadsEnabled to false in JSON config to disable.\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
   }
   const config = loadManagerConfig(options.configFile, process.cwd(), options.overrides);
   const vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });

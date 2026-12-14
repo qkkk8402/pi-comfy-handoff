@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import extension from '../src/extension.js';
 
-const comfyTools = ['comfy_workflow', 'comfy_generate'];
+const comfyTools = ['comfy_workflow', 'comfy_generate', 'comfy_model'];
 
 function harness(initial: string[] = [...comfyTools, 'read', 'bash']) {
   const tools = new Map<string, any>();
@@ -59,6 +59,8 @@ test('disabled tools are removed on startup and next turn, other tools stay acti
       ['comfy_workflow', { action: 'validate', path: 'x' }],
       ['comfy_workflow', { action: 'presets' }],
       ['comfy_generate', { path: 'x' }],
+      ['comfy_model', { action: 'list' }],
+      ['comfy_model', { action: 'download', url: 'https://civitai.com/api/download/models/12345' }],
     ] as const) {
       await assert.rejects(h.tools.get(name).execute('id', args, undefined, undefined, ctx), /disabled/);
     }

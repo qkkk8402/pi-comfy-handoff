@@ -149,21 +149,107 @@ test('manager permits tokenless non-loopback access and enforces configured bear
     const address = manager.server.address(); assert.ok(address && typeof address !== 'string');
     return fetch(`http://127.0.0.1:${address.port}/health`, token ? { headers: { authorization: `Bearer ${token}` } } : undefined);
   };
+  const download = async (manager: ReturnType<typeof makeManager>, token?: string) => {
+    const address = manager.server.address(); assert.ok(address && typeof address !== 'string');
+    return fetch(`http://127.0.0.1:${address.port}/models/lora/download`, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      body: JSON.stringify({ url: 'https://huggingface.co/example/model/resolve/main/fixture.safetensors' }),
+    });
+  };
   const tokenless = makeManager();
   const secured = makeManager('0123456789abcdef');
   try {
     await tokenless.start();
     assert.equal((await request(tokenless)).status, 200);
+    assert.equal((await download(tokenless)).status, 403);
     await tokenless.close();
 
     await secured.start();
     assert.equal((await request(secured)).status, 401);
     assert.equal((await request(secured, 'wrong-token-value')).status, 401);
     assert.equal((await request(secured, '0123456789abcdef')).status, 200);
+    assert.equal((await download(secured, '0123456789abcdef')).status, 503);
   } finally {
     await tokenless.close();
     await secured.close();
     await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('manager LoRA download API validates browser requests and limits concurrent downloads', async () => {
+  await mkdir('work', { recursive: true });
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'manager-lora-'));
+  const started = deferred(); const finish = deferred();
+  const calls: Array<{ url: string; directory: string; maxBytes: number }> = [];
+  const manager = createManager({
+    ...parseManagerConfig({ loraDirectory: './loras', loraMaxBytes: 12345, stateDir: cwd, logLevel: 'silent' }, cwd, {}),
+    listenPort: 0,
+  }, {
+    fetchImpl: async () => new Response('{"models_autoload":false}', { status: 200 }),
+    downloadLora: async (url, directory, maxBytes) => {
+      calls.push({ url, directory, maxBytes }); started.resolve(); await finish.promise;
+      return { filename: 'fixture.safetensors', bytes: 42 };
+    },
+    comfy: {} as any, llama: {} as any, vram: {} as any,
+  });
+  try {
+    await manager.start();
+    const address = manager.server.address(); assert.ok(address && typeof address !== 'string');
+    const endpoint = `http://127.0.0.1:${address.port}/models/lora/download`;
+    const body = JSON.stringify({ url: 'https://huggingface.co/example/model/resolve/main/fixture.safetensors' });
+    assert.equal((await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'text/plain' }, body })).status, 415);
+    assert.equal((await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json', origin: 'http://localhost' }, body })).status, 403);
+    assert.equal((await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' })).status, 400);
+
+    const first = fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    await started.promise;
+    const competing = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    assert.equal(competing.status, 409);
+    finish.resolve();
+    const response = await first;
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { filename: 'fixture.safetensors', bytes: 42 });
+    assert.deepEqual(calls, [{ url: JSON.parse(body).url, directory: join(cwd, 'loras'), maxBytes: 12345 }]);
+  } finally {
+    finish.resolve(); await manager.close(); await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('manager discovers the ComfyUI LoRA directory and explains how to configure a fallback', async () => {
+  await mkdir('work', { recursive: true });
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'manager-lora-discovery-'));
+  let discoveredDirs = [cwd];
+  const calls: string[] = [];
+  const manager = createManager({
+    ...parseManagerConfig({ stateDir: cwd, logLevel: 'silent' }),
+    listenPort: 0,
+  }, {
+    fetchImpl: async input => {
+      const path = new URL(String(input)).pathname;
+      if (path === '/props') return new Response('{"models_autoload":false}', { status: 200 });
+      if (path === '/internal/folder_paths') return new Response(JSON.stringify({ loras: discoveredDirs }), { status: 200 });
+      return new Response('{}', { status: 404 });
+    },
+    downloadLora: async (_url, directory) => { calls.push(directory); return { filename: 'fixture.safetensors', bytes: 42 }; },
+    comfy: {} as any, llama: {} as any, vram: {} as any,
+  });
+  try {
+    await manager.start();
+    const address = manager.server.address(); assert.ok(address && typeof address !== 'string');
+    const endpoint = `http://127.0.0.1:${address.port}/models/lora/download`;
+    const request = () => fetch(endpoint, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ url: 'https://huggingface.co/example/model/resolve/main/fixture.safetensors' }),
+    });
+    assert.equal((await request()).status, 200);
+    assert.deepEqual(calls, [cwd]);
+    discoveredDirs = [];
+    const unavailable = await request();
+    assert.equal(unavailable.status, 503);
+    assert.match((await unavailable.json()).error.message, /Set loraDirectory/);
+    assert.deepEqual(calls, [cwd]);
+  } finally {
+    await manager.close(); await rm(cwd, { recursive: true, force: true });
   }
 });
 
