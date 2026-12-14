@@ -17,6 +17,7 @@ test('manager defaults to loopback and disables unbounded LLM autoload behavior'
   assert.equal(config.loraDirectory, undefined);
   assert.equal(config.loraMaxBytes, 1024 ** 3);
   assert.equal(config.loraDownloadsEnabled, true);
+  assert.equal(parseManagerConfig({}, '/', {}).civitaiApiKey, undefined);
   assert.equal(parseManagerConfig({ logLevel: 'debug' }).logLevel, 'debug');
   assert.throws(() => parseManagerConfig({ logLevel: 'trace' }), /logLevel/);
   assert.throws(() => parseManagerConfig({ logLevel: ['info'] }), /logLevel/);
@@ -36,6 +37,11 @@ test('manager config validates endpoints, VRAM and LoRA download settings', () =
   assert.throws(() => parseManagerConfig({ loraDownloadsEnabled: null }), /loraDownloadsEnabled/);
   assert.throws(() => parseManagerConfig({ loraDirectory: '' }), /loraDirectory/);
   assert.throws(() => parseManagerConfig({ loraMaxBytes: 0 }), /loraMaxBytes/);
+  assert.equal(parseManagerConfig({}, '/', { CIVITAI_API_KEY: 'civitai-private-token' }).civitaiApiKey, 'civitai-private-token');
+  assert.equal(parseManagerConfig({ civitaiApiKeyEnv: 'ALT_CIVITAI_KEY' }, '/', { ALT_CIVITAI_KEY: 'alternate-private-token' }).civitaiApiKey, 'alternate-private-token');
+  assert.equal(parseManagerConfig({}, '/', { CIVITAI_API_KEY: '  \t ' }).civitaiApiKey, undefined);
+  assert.throws(() => parseManagerConfig({ civitaiApiKey: 'json-private-token' }), /environment variable/);
+  assert.throws(() => parseManagerConfig({ civitaiApiKeyEnv: '' }), /civitaiApiKeyEnv/);
   assert.equal(parseManagerConfig({ listenHost: '0.0.0.0', loraDirectory: './lora' }).loraDownloadsEnabled, true);
   assert.equal(parseManagerConfig({ listenHost: '0.0.0.0', loraDirectory: './lora' }, '/', { COMFY_MANAGER_TOKEN: '0123456789abcdef' }).token, '0123456789abcdef');
   assert.equal(loopbackHost('127.0.0.1'), true);

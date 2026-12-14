@@ -13,7 +13,9 @@
 
 ## LoRAの追加
 
-Piの `comfy_model` は `list` でComfyUIの `LoraLoader` が受け付ける名前を取得する。`download` では管理プロセスの `POST /models/lora/download` に公開URLだけを渡す。ダウンロードは既定で有効とし、GPUホストの `loraDownloadsEnabled: false` で停止する。ループバック以外での待ち受けにはダウンロード時に認証を必須とする。保存先には `loraDirectory` を優先し、省略時はローカルのComfyUIが返す先頭のLoRAディレクトリを使う。保存先を特定できない場合はダウンロードを開始しない。管理プロセスは取得元とリダイレクト先、受信サイズ、ファイルのヘッダーを確認し、同名ファイルを上書きせずに配置する。ファイルの取得はGPUを使用せず、推論と生成の排他制御から独立している。
+Piの `comfy_model` は `list` でComfyUIの `LoraLoader` が受け付ける名前を取得する。`download` では管理プロセスの `POST /models/lora/download` に認証情報を含まないURLだけを渡す。ダウンロードは既定で有効とし、GPUホストの `loraDownloadsEnabled: false` で停止する。ループバック以外での待ち受けにはダウンロード時に認証を必須とする。保存先には `loraDirectory` を優先し、省略時はローカルのComfyUIが返す先頭のLoRAディレクトリを使う。保存先を特定できない場合はダウンロードを開始しない。管理プロセスは取得元とリダイレクト先、受信サイズ、ファイルのヘッダーを確認し、同名ファイルを上書きせずに配置する。ファイルの取得はGPUを使用せず、推論と生成の排他制御から独立している。
+
+CivitaiのAPIキーは管理プロセスの環境変数から読み取る。検証済みの `https://civitai.com/api/download/models/{id}` への初回リクエストにだけBearer認証を付ける。転送先では同一ホストでも認証ヘッダーを引き継がない。Piと管理プロセス間の認証には従来の管理プロセス用トークンを使う。
 
 ## 生成と推論の排他
 

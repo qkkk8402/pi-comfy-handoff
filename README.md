@@ -190,7 +190,7 @@ Piの `comfy_model` で、ComfyUIが認識しているLoRAの一覧を確認で�
 
 `npm run manager -- --config manager.json` で起動します。ループバック以外で待ち受ける場合は、管理プロセスに16文字以上の `COMFY_MANAGER_TOKEN` を設定し、Piにも同じトークンを設定してください。
 
-Piに「このURLのLoRAを追加して」と依頼します。次の例のURLは公開ファイルのダウンロードURLに置き換えてください。
+Piに「このURLのLoRAを追加して」と依頼します。次の例のURLは対象ファイルのダウンロードURLに置き換えてください。
 
 ```json
 { "action": "download", "url": "https://huggingface.co/owner/repo/resolve/main/example.safetensors" }
@@ -202,9 +202,28 @@ CivitaiではモデルのバージョンIDを使います。
 { "action": "download", "url": "https://civitai.com/api/download/models/123456" }
 ```
 
-- ログイン不要のHugging FaceとCivitaiのLoRA（`.safetensors`）に対応します。配布ページのURLやトークン付きURLは使わないでください。
+- Hugging Faceの公開LoRAとCivitaiのLoRA（`.safetensors`）に対応します。配布ページのURLやトークン付きURLは使わないでください。
 - `loraMaxBytes` は1ファイルの上限です。省略時は1 GiBです。ディスクの合計使用量には上限を設けていません。
 - 管理プロセスがGPUホストへ直接保存します。同名ファイルは上書きしません。取得後は `list` で名前を確認し、ワークフローの `LoraLoader` に指定してください。ダウンロードだけで生成設定は変わりません。
+
+#### Civitaiの認証が必要な場合
+
+キーを設定しなくても、ログイン不要のモデルを取得できます。ログインが必要なモデルには、[Civitaiのアカウント設定](https://civitai.com/user/account)でモデルの読み取り権限を持つAPIキーを作成し、GPUホストの管理プロセスにだけ環境変数 `CIVITAI_API_KEY` を設定します。管理プロセスが使うアカウントにダウンロード権限が必要です。
+
+Bashでは次のように起動すると、入力したキーをコマンド履歴に残さずに済みます。設定ファイルを使う場合は起動コマンドの末尾に `-- --config manager.json` を追加してください。
+
+```bash
+(
+  read -rsp 'Civitai API key: ' CIVITAI_API_KEY || exit 1
+  printf '\n'
+  export CIVITAI_API_KEY
+  npm run manager
+)
+```
+
+環境変数名を変更する場合だけ、`manager.json` に `"civitaiApiKeyEnv": "MY_CIVITAI_KEY"` のように名前を指定します。キーの値はJSON、Piの設定、会話、URLに書かないでください。Piから渡すURLは上の例と同じです。管理プロセスは最初のCivitai APIリクエストにだけ認証ヘッダーを付けます。
+
+管理プロセスのダウンロード機能を使える利用者は、そのキーの権限でモデルを取得できます。共有環境では接続できる利用者を制限してください。Piのシェルからもキーを隔離する必要がある場合は、管理プロセスを別のOSユーザーやホストで実行してください。
 
 ### 定番ワークフローをプリセットとして使う
 

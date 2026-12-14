@@ -251,7 +251,7 @@ export default function extension(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: 'comfy_model', label: 'Manage ComfyUI LoRAs', executionMode: 'sequential',
-    description: 'LoRA only. list reads installed LoRA filenames from ComfyUI LoraLoader. download requires an exact public Hugging Face resolve URL or Civitai api/download/models URL explicitly supplied by the user; the VRAM manager downloads it into the LoRA directory.',
+    description: 'LoRA only. list reads installed LoRA filenames from ComfyUI LoraLoader. download requires an exact public Hugging Face resolve URL or Civitai api/download/models URL explicitly supplied by the user; the manager handles optional Civitai authentication. Never request API keys or include credentials in URLs.',
     parameters: Type.Object({
       action: Type.Union([Type.Literal('list'), Type.Literal('download')]),
       url: Type.Optional(Type.String()),

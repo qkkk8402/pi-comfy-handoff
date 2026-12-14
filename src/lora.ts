@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 
 export type LoraDownloadErrorCode =
   | 'invalid_url' | 'unsupported_source' | 'unsafe_redirect' | 'not_public' | 'not_found'
+  | 'civitai_key_required' | 'civitai_auth_failed' | 'civitai_forbidden'
   | 'too_large' | 'invalid_file' | 'file_exists' | 'timeout' | 'upstream' | 'io';
 
 /** A download failure with a safe, URL- and path-free message for callers. */
@@ -24,10 +25,13 @@ type Source = 'huggingface' | 'civitai';
 function fail(code: LoraDownloadErrorCode): never {
   const messages: Record<LoraDownloadErrorCode, string> = {
     invalid_url: 'The download URL is invalid.',
-    unsupported_source: 'Only public Hugging Face and Civitai model downloads are supported.',
+    unsupported_source: 'Only Hugging Face and Civitai model downloads are supported.',
     unsafe_redirect: 'The download redirected to an unsupported host.',
     not_public: 'The model is not publicly downloadable.',
     not_found: 'The model file was not found.',
+    civitai_key_required: 'Set CIVITAI_API_KEY in the manager environment and retry.',
+    civitai_auth_failed: 'Civitai rejected the configured API key. Check the key and retry.',
+    civitai_forbidden: 'Civitai denied access to this model for the configured API key.',
     too_large: 'The model file exceeds the configured size limit.',
     invalid_file: 'The download is not a valid LoRA safetensors file.',
     file_exists: 'A file with that name already exists.',
@@ -52,7 +56,7 @@ function provider(url: URL): Source {
   fail('unsupported_source');
 }
 
-/** Validate and normalize a public provider URL before presenting it to a user. */
+/** Validate and normalize a provider URL without embedded credentials. */
 export function validateLoraDownloadUrl(value: string): string {
   let url: URL;
   try { url = new URL(value); }
@@ -137,8 +141,8 @@ function validateSafetensors(header: Buffer, fileBytes: number): void {
   if (lastOffset !== fileBytes - 8 - headerSize) fail('invalid_file');
 }
 
-/** Download a public Hugging Face or Civitai LoRA into directory without replacing existing files. */
-export async function downloadLora(url: string, directory: string, maxBytes: number): Promise<{ filename: string; bytes: number }> {
+/** Download a Hugging Face or Civitai LoRA into directory without replacing existing files. */
+export async function downloadLora(url: string, directory: string, maxBytes: number, civitaiApiKey?: string): Promise<{ filename: string; bytes: number }> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new TypeError('maxBytes must be a positive safe integer');
   let target: URL;
   let source: Source;
@@ -160,11 +164,20 @@ export async function downloadLora(url: string, directory: string, maxBytes: num
     let response: Response | undefined;
     for (let redirects = 0; redirects <= maxRedirects; redirects++) {
       if (target.protocol !== 'https:' || target.port || !allowedHost(source, target.hostname) || target.username || target.password) fail('unsafe_redirect');
-      response = await fetch(target, { redirect: 'manual', signal: controller.signal });
+      const initialCivitaiRequest = source === 'civitai' && redirects === 0;
+      response = await fetch(target, {
+        ...(initialCivitaiRequest && civitaiApiKey ? { headers: { authorization: `Bearer ${civitaiApiKey}` } } : {}),
+        redirect: 'manual', signal: controller.signal,
+      });
+      if (initialCivitaiRequest && (response.status === 401 || response.status === 403)) {
+        if (!civitaiApiKey) fail('civitai_key_required');
+        fail(response.status === 401 ? 'civitai_auth_failed' : 'civitai_forbidden');
+      }
       if (!redirectStatuses.has(response.status)) break;
       const location = response.headers.get('location');
       await response.body?.cancel();
       if (!location || redirects === maxRedirects) fail('unsafe_redirect');
+      if (source === 'civitai' && civitaiApiKey && location.includes(civitaiApiKey)) fail('unsafe_redirect');
       try { target = new URL(location, target); }
       catch { fail('unsafe_redirect'); }
     }
@@ -175,6 +188,7 @@ export async function downloadLora(url: string, directory: string, maxBytes: num
     const declared = response.headers.get('content-length');
     if (declared && /^\d+$/.test(declared) && Number(declared) > maxBytes) fail('too_large');
     const filename = safeFilename(response, target, sourceUrl, source);
+    if (source === 'civitai' && civitaiApiKey && filename.includes(civitaiApiKey)) fail('invalid_file');
     await mkdir(directory, { recursive: true });
     const destination = resolve(directory, filename);
     temporary = resolve(directory, `.${randomUUID()}.part`);

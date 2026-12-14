@@ -33,6 +33,7 @@ export interface ManagerConfig extends HostConfig {
   gpu?: string;
   token?: string;
   logLevel?: 'silent' | 'error' | 'info' | 'debug';
+  civitaiApiKey?: string;
   loraDownloadsEnabled: boolean;
   loraDirectory?: string;
   loraMaxBytes: number;

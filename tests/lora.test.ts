@@ -30,6 +30,7 @@ test('downloads a public Civitai LoRA, follows only approved HTTPS CDN redirects
     globalThis.fetch = (async (input, init) => {
       calls++;
       assert.equal(init?.redirect, 'manual');
+      assert.equal(init?.headers, undefined);
       if (calls % 2 === 1) return new Response(null, { status: 307, headers: {
         location: 'https://civitai-delivery-worker-prod.5ac0637cfd0766c97916cefa3764fbdf.r2.cloudflarestorage.com/model.safetensors',
       } });
@@ -126,5 +127,96 @@ test('Civitai preserves bracketed attachment names but rejects path components',
       assert.deepEqual(await downloadLora(url, directory, data.length), { filename, bytes: data.length });
       assert.deepEqual(await readFile(join(directory, filename)), data);
     }
+  });
+});
+
+test('Civitai API keys are sent only to the first validated API request', async t => {
+  await inDirectory(async directory => {
+    const data = safetensors();
+    const key = 'civitai-secret-test-key';
+    const requests = t.mock.method(globalThis, 'fetch', async (input: URL, init?: RequestInit) => {
+      if (input.hostname === 'civitai.com') {
+        assert.equal(input.pathname, '/api/download/models/12345');
+        assert.equal(new Headers(init?.headers).get('authorization'), `Bearer ${key}`);
+        return new Response(null, { status: 307, headers: { location: 'https://b2.civitai.com/model.safetensors?signature=fixture' } });
+      }
+      assert.equal(input.hostname, 'b2.civitai.com');
+      assert.equal(init?.headers, undefined);
+      return new Response(new Uint8Array(data));
+    });
+    const result = await downloadLora('https://civitai.com/api/download/models/12345', directory, data.length, key);
+    assert.deepEqual(result, { filename: 'model.safetensors', bytes: data.length });
+    assert.equal(requests.mock.callCount(), 2);
+  });
+});
+
+test('Civitai authentication failures have safe key guidance without exposing secrets or response details', async t => {
+  await inDirectory(async directory => {
+    const key = 'very-secret-civitai-key';
+    let responseStatus = 401;
+    const fetchMock = t.mock.method(globalThis, 'fetch', async (_input: URL, init?: RequestInit) => {
+      const authorization = new Headers(init?.headers).get('authorization');
+      if (!authorization) assert.equal(init?.headers, undefined);
+      else assert.equal(authorization, `Bearer ${key}`);
+      return new Response(JSON.stringify({ error: `private response contains ${key}` }), {
+        status: responseStatus,
+      });
+    });
+    const url = 'https://civitai.com/api/download/models/12345';
+    for (const [apiKey, status, expectedCode] of [
+      [undefined, 401, 'civitai_key_required'],
+      [undefined, 403, 'civitai_key_required'],
+      [key, 401, 'civitai_auth_failed'],
+      [key, 403, 'civitai_forbidden'],
+    ] as const) {
+      responseStatus = status;
+      fetchMock.mock.resetCalls();
+      await assert.rejects(downloadLora(url, directory, 1024, apiKey), (error: unknown) => {
+        assert.ok(error instanceof LoraDownloadError);
+        assert.equal(error.code, expectedCode);
+        if (expectedCode === 'civitai_key_required') assert.equal(error.message, 'Set CIVITAI_API_KEY in the manager environment and retry.');
+        else assert.match(error.message, /Civitai/);
+        assert.equal(`${error.name} ${error.message} ${error.stack ?? ''}`.includes(key), false);
+        assert.equal(`${error.name} ${error.message}`.includes('private response contains'), false);
+        return true;
+      });
+      assert.equal(fetchMock.mock.callCount(), 1);
+    }
+  });
+});
+
+test('a Civitai key is never sent to Hugging Face', async t => {
+  await inDirectory(async directory => {
+    const data = safetensors();
+    const key = 'never-send-this-civitai-key';
+    const requests = t.mock.method(globalThis, 'fetch', async (input: URL, init?: RequestInit) => {
+      if (input.hostname === 'huggingface.co') {
+        assert.equal(init?.headers, undefined);
+        return new Response(null, { status: 302, headers: { location: 'https://cas-bridge.xethub.hf.co/object?signature=fixture' } });
+      }
+      assert.equal(input.hostname, 'cas-bridge.xethub.hf.co');
+      assert.equal(init?.headers, undefined);
+      return new Response(new Uint8Array(data));
+    });
+    const result = await downloadLora('https://huggingface.co/user/repo/resolve/main/style.safetensors', directory, data.length, key);
+    assert.deepEqual(result, { filename: 'style.safetensors', bytes: data.length });
+    assert.equal(requests.mock.callCount(), 2);
+  });
+});
+
+test('Civitai cannot reflect a key into a redirect or saved filename', async t => {
+  await inDirectory(async directory => {
+    const key = 'fixture-civitai-secret';
+    const url = 'https://civitai.com/api/download/models/12345';
+    const requests = t.mock.method(globalThis, 'fetch', async () => new Response(null, {
+      status: 307, headers: { location: `https://b2.civitai.com/model.safetensors?token=${key}` },
+    }));
+    await assert.rejects(downloadLora(url, directory, 1024, key), { code: 'unsafe_redirect' });
+    assert.equal(requests.mock.callCount(), 1);
+    requests.mock.mockImplementationOnce(async () => new Response(new Uint8Array(safetensors()), {
+      headers: { 'content-disposition': `attachment; filename="${key}.safetensors"` },
+    }));
+    await assert.rejects(downloadLora(url, directory, 1024, key), { code: 'invalid_file' });
+    assert.deepEqual(await readdir(directory), []);
   });
 });

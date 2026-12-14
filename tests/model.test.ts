@@ -18,7 +18,7 @@ function context(cwd: string) {
   return { cwd, model: { id: 'test-model' }, ui: { notify() {} }, isIdle: () => true };
 }
 
-test('comfy_model lists installed LoraLoader choices and downloads only an explicitly supplied public model URL', async t => {
+test('comfy_model lists installed LoraLoader choices and downloads only an explicitly supplied model URL without credentials', async t => {
   await mkdir('work', { recursive: true });
   const cwd = await mkdtemp(join(process.cwd(), 'work', 'comfy-model-'));
   const calls: Array<{ url: string; method: string; body?: unknown; signal?: AbortSignal | null }> = [];
@@ -59,7 +59,7 @@ test('comfy_model lists installed LoraLoader choices and downloads only an expli
   } finally { await rm(cwd, { recursive: true, force: true }); }
 });
 
-test('comfy_model refuses non-public, non-LoRA, and non-user-supplied download URLs before manager access', async t => {
+test('comfy_model rejects invalid download URLs and embedded credentials before manager access', async t => {
   await mkdir('work', { recursive: true });
   const cwd = await mkdtemp(join(process.cwd(), 'work', 'comfy-model-url-'));
   try {
@@ -76,6 +76,7 @@ test('comfy_model refuses non-public, non-LoRA, and non-user-supplied download U
       'https://huggingface.co/example/styles/blob/main/custom.safetensors',
       'https://huggingface.co/example/styles/resolve/main/custom.ckpt',
       'https://huggingface.co/example/styles/resolve/main/custom.safetensors?token=secret',
+      'https://civitai.com/api/download/models/12345?token=secret',
       'https://civitai.com/api/download/models/not-a-model-id',
     ]) {
       await assert.rejects(tool.execute('invalid', { action: 'download', url }, undefined, undefined, ctx));

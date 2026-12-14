@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createManager } from '../src/manager.js';
 import { parseManagerConfig } from '../src/manager-config.js';
+import { LoraDownloadError } from '../src/lora.js';
 import type { ComfyAdapter, QueueState, Workflow } from '../src/types.js';
 
 function deferred() {
@@ -153,7 +154,7 @@ test('manager permits tokenless non-loopback access and enforces configured bear
     const address = manager.server.address(); assert.ok(address && typeof address !== 'string');
     return fetch(`http://127.0.0.1:${address.port}/models/lora/download`, {
       method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-      body: JSON.stringify({ url: 'https://huggingface.co/example/model/resolve/main/fixture.safetensors' }),
+      body: JSON.stringify({ url: 'https://civitai.com/api/download/models/12345' }),
     });
   };
   const tokenless = makeManager();
@@ -180,16 +181,21 @@ test('manager LoRA download API validates browser requests and limits concurrent
   await mkdir('work', { recursive: true });
   const cwd = await mkdtemp(join(process.cwd(), 'work', 'manager-lora-'));
   const started = deferred(); const finish = deferred();
-  const calls: Array<{ url: string; directory: string; maxBytes: number }> = [];
+  const apiKey = 'civitai-private-token';
+  const calls: Array<{ url: string; directory: string; maxBytes: number; civitaiApiKey?: string }> = [];
+  const logs: string[] = [];
+  let rejectCivitai = false;
   const manager = createManager({
-    ...parseManagerConfig({ loraDirectory: './loras', loraMaxBytes: 12345, stateDir: cwd, logLevel: 'silent' }, cwd, {}),
+    ...parseManagerConfig({ loraDirectory: './loras', loraMaxBytes: 12345, stateDir: cwd, logLevel: 'debug' }, cwd, { CIVITAI_API_KEY: apiKey }),
     listenPort: 0,
   }, {
     fetchImpl: async () => new Response('{"models_autoload":false}', { status: 200 }),
-    downloadLora: async (url, directory, maxBytes) => {
-      calls.push({ url, directory, maxBytes }); started.resolve(); await finish.promise;
+    downloadLora: async (url, directory, maxBytes, civitaiApiKey) => {
+      calls.push({ url, directory, maxBytes, civitaiApiKey }); started.resolve(); await finish.promise;
+      if (rejectCivitai) throw new LoraDownloadError('civitai_auth_failed', `Civitai rejected key ${apiKey}.`);
       return { filename: 'fixture.safetensors', bytes: 42 };
     },
+    logSink: line => logs.push(line),
     comfy: {} as any, llama: {} as any, vram: {} as any,
   });
   try {
@@ -208,8 +214,17 @@ test('manager LoRA download API validates browser requests and limits concurrent
     finish.resolve();
     const response = await first;
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { filename: 'fixture.safetensors', bytes: 42 });
-    assert.deepEqual(calls, [{ url: JSON.parse(body).url, directory: join(cwd, 'loras'), maxBytes: 12345 }]);
+    const responseText = await response.text();
+    assert.deepEqual(JSON.parse(responseText), { filename: 'fixture.safetensors', bytes: 42 });
+    assert.ok(!responseText.includes(apiKey));
+    assert.deepEqual(calls, [{ url: JSON.parse(body).url, directory: join(cwd, 'loras'), maxBytes: 12345, civitaiApiKey: apiKey }]);
+
+    rejectCivitai = true;
+    const upstreamAuth = await fetch(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+    const errorText = await upstreamAuth.text();
+    assert.equal(upstreamAuth.status, 403);
+    assert.ok(!errorText.includes(apiKey));
+    assert.ok(!logs.join('\n').includes(apiKey));
   } finally {
     finish.resolve(); await manager.close(); await rm(cwd, { recursive: true, force: true });
   }

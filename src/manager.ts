@@ -176,7 +176,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const timers = new Set<NodeJS.Timeout>();
   const redactClientError = (error: unknown): string => {
     let detail = error instanceof Error ? error.message : String(error);
-    for (const secret of [config.token, config.comfyApiKey, config.llamaApiKey]) {
+    for (const secret of [config.token, config.comfyApiKey, config.llamaApiKey, config.civitaiApiKey]) {
       if (secret) detail = detail.split(secret).join('[redacted]');
     }
     return detail.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').replace(/[\r\n\t]+/g, ' ').slice(0, 1000);
@@ -538,7 +538,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
               sendError(res, 503, 'Could not find the ComfyUI LoRA directory. Set loraDirectory in manager config.'); return;
             }
           }
-          const result = await downloadLoraFile(body.url, directory, config.loraMaxBytes);
+          const result = await downloadLoraFile(body.url, directory, config.loraMaxBytes, config.civitaiApiKey);
           sendJson(res, 200, result);
         } catch (error) {
           if (error instanceof HttpError) throw error;
@@ -547,8 +547,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
               invalid_url: 400, unsupported_source: 400, unsafe_redirect: 400, not_public: 400,
               not_found: 404, too_large: 413, invalid_file: 422, file_exists: 409,
               timeout: 504, upstream: 502, io: 500,
+              civitai_key_required: 403, civitai_auth_failed: 403, civitai_forbidden: 403,
             };
-            sendError(res, status[error.code], error.message);
+            sendError(res, status[error.code], redactClientError(error.message));
           } else {
             logger.log('error', `LoRA download failed: ${errorCode(error)}`);
             sendError(res, 500, 'LoRA download failed');
