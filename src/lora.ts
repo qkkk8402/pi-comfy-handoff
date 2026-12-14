@@ -64,6 +64,7 @@ export function validateLoraDownloadUrl(value: string): string {
 function allowedHost(source: Source, hostname: string): boolean {
   if (source === 'huggingface') {
     return hostname === 'huggingface.co'
+      || /^[a-z]{2}\.aws\.cdn\.hf\.co$/.test(hostname)
       || hostname === 'cdn-lfs.huggingface.co'
       || hostname === 'cdn-lfs-us-1.huggingface.co'
       || /^([a-z0-9-]+\.)?xethub\.hf\.co$/.test(hostname);
@@ -89,7 +90,7 @@ function safeFilename(response: Response, url: URL, sourceUrl: URL, source: Sour
   if (!candidate) fail('invalid_file');
   const normalized = candidate.replaceAll('\\', '/');
   if (basename(normalized) !== normalized) fail('invalid_file');
-  if (Buffer.byteLength(candidate) > 240 || !/^[\p{L}\p{N}][\p{L}\p{M}\p{N} ._()-]*\.safetensors$/iu.test(candidate) || /[. ]\.safetensors$/i.test(candidate)) {
+  if (Buffer.byteLength(candidate) > 240 || !/^[\p{L}\p{N}\[][\p{L}\p{M}\p{N} ._()\[\]-]*\.safetensors$/iu.test(candidate) || /[. ]\.safetensors$/i.test(candidate)) {
     fail('invalid_file');
   }
   return candidate;

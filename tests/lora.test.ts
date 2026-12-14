@@ -88,3 +88,43 @@ test('Hugging Face keeps the original filename across a signed redirect and chec
     assert.deepEqual(await readFile(join(directory, '水彩.safetensors')), data);
   });
 });
+
+test('Hugging Face follows its AWS CDN redirect and rejects lookalike or cross-provider hosts', async t => {
+  await inDirectory(async directory => {
+    const data = safetensors();
+    const original = 'https://huggingface.co/user/repo/resolve/main/style.safetensors';
+    let location = 'https://us.aws.cdn.hf.co/xet-bridge-us/123?signature=fixture';
+    const requests = t.mock.method(globalThis, 'fetch', async (input: URL) => {
+      if (input.hostname === 'huggingface.co') return new Response(null, { status: 302, headers: { location } });
+      return new Response(new Uint8Array(data));
+    });
+    assert.deepEqual(await downloadLora(original, directory, data.length), { filename: 'style.safetensors', bytes: data.length });
+    assert.deepEqual(await readFile(join(directory, 'style.safetensors')), data);
+    for (const host of ['us.aws.cdn.hf.co.attacker.example', 'not-us.aws.cdn.hf.co', 'b2.civitai.com']) {
+      location = `https://${host}/file.safetensors`;
+      requests.mock.resetCalls();
+      await assert.rejects(downloadLora(original, directory, data.length), { code: 'unsafe_redirect' });
+      assert.equal(requests.mock.callCount(), 1);
+    }
+  });
+});
+
+test('Civitai preserves bracketed attachment names but rejects path components', async t => {
+  await inDirectory(async directory => {
+    const data = safetensors();
+    const url = 'https://civitai.com/api/download/models/1558543';
+    let filename: string;
+    t.mock.method(globalThis, 'fetch', async (input: URL) => {
+      if (input.hostname === 'civitai.com') return new Response(null, { status: 307, headers: { location: 'https://b2.civitai.com/object' } });
+      return new Response(new Uint8Array(data), { headers: { 'content-disposition': `attachment; filename="${filename}"` } });
+    });
+    for (filename of ['../escape.safetensors', '..\\escape.safetensors', 'folder/name.safetensors']) {
+      await assert.rejects(downloadLora(url, directory, data.length), { code: 'invalid_file' });
+    }
+    assert.deepEqual(await readdir(directory), []);
+    for (filename of ['Abstract Painting - Style [LoRA] - Pony V6 XL.safetensors', '[Style] ink.safetensors']) {
+      assert.deepEqual(await downloadLora(url, directory, data.length), { filename, bytes: data.length });
+      assert.deepEqual(await readFile(join(directory, filename)), data);
+    }
+  });
+});
