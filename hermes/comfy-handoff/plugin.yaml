@@ -1,0 +1,3 @@
+name: comfy-handoff
+version: "0.1.0"
+description: "Edit ComfyUI workflows and generate images and videos through a VRAM manager."

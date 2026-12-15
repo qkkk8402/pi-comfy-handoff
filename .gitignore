@@ -16,3 +16,6 @@ outputs/
 .pi-comfy-manager/
 manager.json
 comfy-manager.json
+
+.hermes-comfy/
+__pycache__/

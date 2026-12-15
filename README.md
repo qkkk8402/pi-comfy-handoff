@@ -1,5 +1,7 @@
 # pi-comfy-handoff
 
+[Hermes Agent での設定と使い方](HERMES.md)
+
 Pi coding agentからComfyUIのワークフローを編集し、画像・動画を生成します。GPUホストの管理プロセスが、LLM（llama-serverまたはStrata）とComfyUIのモデル切替を担当します。Piは同じホストでも、別マシン・仮想OSでも実行できます。
 
 ```text
