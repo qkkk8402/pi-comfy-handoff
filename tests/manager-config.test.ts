@@ -56,6 +56,40 @@ test('manager config validates endpoints, VRAM and LoRA download settings', () =
   assert.equal(config.token, '0123456789abcdef');
 });
 
+test('strata management defaults to external and resolves model args in order', () => {
+  assert.equal(parseManagerConfig({ llmBackend: 'strata' }).strata, undefined);
+  const config = parseManagerConfig({
+    llmBackend: 'strata',
+    llamaServerUrl: 'http://localhost:8080/',
+    strata: {
+      processManagement: 'managed', command: './bin/strata', cwd: './runtime', defaultModel: 'org/model',
+      args: ['--host', '127.0.0.1'], presets: { quant: ['--quant', 'q4'] }, profiles: { long: ['--ctx-size', '8192'] },
+      models: { 'org/model': { preset: 'quant', profile: 'long', args: ['--threads', '8'] }, 'org/other': { args: ['--threads', '4'] } },
+    },
+  }, '/host');
+  assert.deepEqual(config.strata, {
+    processManagement: 'managed', command: './bin/strata', cwd: '/host/runtime', defaultModel: 'org/model',
+    startupTimeoutMs: 120_000, stopTimeoutMs: 30_000,
+    models: {
+      'org/model': { args: ['--host', '127.0.0.1', '--quant', 'q4', '--ctx-size', '8192', '--threads', '8'] },
+      'org/other': { args: ['--host', '127.0.0.1', '--threads', '4'] },
+    },
+  });
+});
+
+test('managed strata settings validate endpoint, process options and profile references', () => {
+  const managed = { llmBackend: 'strata', strata: { processManagement: 'managed', defaultModel: 'm' } };
+  assert.throws(() => parseManagerConfig({ ...managed, llamaServerUrl: 'http://0.0.0.0:8080' }), /loopback HTTP root URL/);
+  assert.throws(() => parseManagerConfig({ ...managed, llamaServerUrl: 'https://127.0.0.1:8080' }), /loopback HTTP root URL/);
+  assert.throws(() => parseManagerConfig({ llmBackend: 'strata', strata: { processManagement: 'managed' } }), /defaultModel/);
+  assert.throws(() => parseManagerConfig({ llmBackend: 'strata', strata: { processManagement: 'managed', defaultModel: 'missing' } }), /configured strata.models entry/);
+  assert.throws(() => parseManagerConfig({ llmBackend: 'llama.cpp', strata: { processManagement: 'managed', defaultModel: 'm', models: { m: {} } } }), /requires llmBackend=strata/);
+  assert.throws(() => parseManagerConfig({ llmBackend: 'strata', strata: { processManagement: 'automatic' } }), /processManagement/);
+  assert.throws(() => parseManagerConfig({ ...managed, strata: { processManagement: 'managed', defaultModel: 'm', args: ['--x', 1] } }), /strata.args/);
+  assert.throws(() => parseManagerConfig({ ...managed, strata: { processManagement: 'managed', defaultModel: 'm', models: { m: { preset: 'missing' } } } }), /configured preset/);
+  assert.throws(() => parseManagerConfig({ ...managed, strata: { processManagement: 'managed', defaultModel: 'm', models: { constructor: { args: [] } } } }), /invalid model ID/);
+});
+
 test('manager CLI options override JSON while preserving unoverridden values', () => {
   const workDir = join(process.cwd(), 'work');
   mkdirSync(workDir, { recursive: true });

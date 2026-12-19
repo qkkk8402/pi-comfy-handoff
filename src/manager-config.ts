@@ -29,6 +29,77 @@ export function loopbackHost(host: string): boolean {
   return false;
 }
 
+function record(value: unknown, name: string): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${name} must be an object`);
+  return value as Record<string, unknown>;
+}
+
+function argsList(value: unknown, name: string): string[] {
+  if (!Array.isArray(value) || value.some(arg => typeof arg !== 'string' || arg.includes('\0'))) {
+    throw new Error(`${name} must be an array of strings`);
+  }
+  return [...value] as string[];
+}
+
+function strataConfig(raw: unknown, cwd: string, llamaServerUrl: string): ManagerConfig['strata'] {
+  if (raw === undefined) return undefined;
+  const value = record(raw, 'strata');
+  const management = value.processManagement ?? 'external';
+  if (management !== 'external' && management !== 'managed') throw new Error('strata.processManagement must be external or managed');
+  if (management === 'external') return undefined;
+
+  const serverUrl = new URL(llamaServerUrl);
+  if (!loopbackHost(serverUrl.hostname) || serverUrl.protocol !== 'http:' || serverUrl.pathname !== '/') {
+    throw new Error('llamaServerUrl must be a loopback HTTP root URL when strata processManagement is managed');
+  }
+  const command = value.command ?? 'strata';
+  if (typeof command !== 'string' || !command.trim() || command.includes('\0')) throw new Error('strata.command must be a nonempty executable path');
+  const directory = value.cwd ?? cwd;
+  if (typeof directory !== 'string' || !directory.trim() || directory.includes('\0')) throw new Error('strata.cwd must be a nonempty directory path');
+  const defaultModel = value.defaultModel;
+  if (typeof defaultModel !== 'string' || !defaultModel.trim() || defaultModel.includes('\0')) throw new Error('strata.defaultModel must be a nonempty model ID');
+
+  const common = value.args === undefined ? [] : argsList(value.args, 'strata.args');
+  const presets = value.presets === undefined ? {} : record(value.presets, 'strata.presets');
+  const profiles = value.profiles === undefined ? {} : record(value.profiles, 'strata.profiles');
+  const modelConfig = value.models === undefined ? {} : record(value.models, 'strata.models');
+  const collections = [presets, profiles];
+  const validatedCollections = collections.map((collection, i) => {
+    const label = i === 0 ? 'strata.presets' : 'strata.profiles';
+    const result = new Map<string, string[]>();
+    for (const [name, args] of Object.entries(collection)) {
+      if (!name.trim() || name === '__proto__' || name === 'constructor' || name === 'prototype') throw new Error(`${label} contains an invalid name`);
+      result.set(name, argsList(args, `${label}.${name}`));
+    }
+    return result;
+  });
+  const presetMap = validatedCollections[0]!;
+  const profileMap = validatedCollections[1]!;
+  const models: Record<string, { args: string[] }> = {};
+  for (const [id, config] of Object.entries(modelConfig)) {
+    if (!id.trim() || id === '__proto__' || id === 'constructor' || id === 'prototype') throw new Error('strata.models contains an invalid model ID');
+    const model = record(config, `strata.models.${id}`);
+    let args = [...common];
+    if (model.preset !== undefined) {
+      if (typeof model.preset !== 'string' || !presetMap.has(model.preset)) throw new Error(`strata.models.${id}.preset must name a configured preset`);
+      args.push(...presetMap.get(model.preset)!);
+    }
+    if (model.profile !== undefined) {
+      if (typeof model.profile !== 'string' || !profileMap.has(model.profile)) throw new Error(`strata.models.${id}.profile must name a configured profile`);
+      args.push(...profileMap.get(model.profile)!);
+    }
+    if (model.args !== undefined) args.push(...argsList(model.args, `strata.models.${id}.args`));
+    models[id] = { args };
+  }
+  if (!Object.hasOwn(models, defaultModel)) throw new Error('strata.defaultModel must name a configured strata.models entry');
+  return {
+    processManagement: 'managed', command, cwd: resolve(cwd, directory), defaultModel,
+    startupTimeoutMs: positiveInteger(value.startupTimeoutMs, 120_000, 'strata.startupTimeoutMs'),
+    stopTimeoutMs: positiveInteger(value.stopTimeoutMs, 30_000, 'strata.stopTimeoutMs'),
+    models,
+  };
+}
+
 export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.cwd(), env: NodeJS.ProcessEnv = process.env): ManagerConfig {
   const llmBackend = raw.llmBackend === undefined ? 'llama.cpp' : raw.llmBackend;
   if (llmBackend !== 'llama.cpp' && llmBackend !== 'strata') throw new Error('llmBackend must be llama.cpp or strata');
@@ -65,8 +136,12 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
   if (typeof loraDownloadsEnabled !== 'boolean') throw new Error('loraDownloadsEnabled must be a boolean');
   const gpu = raw.gpu;
   if (gpu !== undefined && (typeof gpu !== 'string' || !gpu.trim())) throw new Error('gpu must be a device selector string');
+  const llamaServerUrl = endpoint(raw.llamaServerUrl, 'http://127.0.0.1:8080', 'llamaServerUrl');
+  const strata = strataConfig(raw.strata, cwd, llamaServerUrl);
+  if (strata && llmBackend !== 'strata') throw new Error('strata.processManagement managed requires llmBackend=strata');
   return {
     llmBackend,
+    strata,
     listenHost,
     logLevel: logLevel as ManagerConfig['logLevel'],
     listenPort: (() => {
@@ -75,7 +150,7 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
       return port;
     })(),
     comfyuiUrl: endpoint(raw.comfyuiUrl, 'http://127.0.0.1:8188', 'comfyuiUrl'),
-    llamaServerUrl: endpoint(raw.llamaServerUrl, 'http://127.0.0.1:8080', 'llamaServerUrl'),
+    llamaServerUrl,
     stateDir: resolve(cwd, typeof raw.stateDir === 'string' ? raw.stateDir : './.pi-comfy-manager'),
     loraDirectory: loraDirectory ? resolve(cwd, loraDirectory) : undefined,
     loraDownloadsEnabled,

@@ -7,6 +7,7 @@ import { pathToFileURL } from 'node:url';
 import { ComfyClient } from './comfy.js';
 import { loadManagerConfig, loopbackHost, parseManagerArgs } from './manager-config.js';
 import { LlamaRouterClient } from './llama.js';
+import { StrataProcess } from './strata-process.js';
 import { downloadLora, LoraDownloadError } from './lora.js';
 import { discoverLoraDirectory } from './lora-directory.js';
 import { Runner, type RunState } from './runner.js';
@@ -207,6 +208,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     apiKey: config.llamaApiKey,
     onDiagnostic: message => logger.log(/retry=1|recoveredAfter=|retryFailed=|failed elapsed=.*(?:code=|cause=)|timeout=.*cause=/.test(message) ? 'info' : 'debug', `llama ${redactClientError(message)}`),
   }) as LlamaRouterClient & LlamaAdapter;
+  // Managed Strata is optional; when absent the configured llama endpoint keeps
+  // its existing external-server lifecycle and routing behavior.
+  const strataProcess = config.strata ? new StrataProcess(config.strata, config.llamaServerUrl, llama) : undefined;
   let vram = dependencies.vram;
   const waitForVramRelease = async (minFreeMiB?: number): Promise<void> => {
     logger.log('info', `VRAM release wait begin mode=${minFreeMiB === undefined ? 'stability-only' : `minimum-free minFreeMiB=${minFreeMiB}`}`);
@@ -243,6 +247,16 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   let ready = false;
   let job: { id: string; modelId?: string; workflows: Workflow[]; accepted: Promise<RunState>; task: Promise<RunState> } | undefined;
   let drainResolver: (() => void) | undefined;
+
+  const listRoutedModels = async () => {
+    if (!config.strata) return llama.listModels();
+    const current = strataProcess?.currentModel;
+    const [actual] = current ? await llama.listModels() : [];
+    return Object.keys(config.strata.models).map(name => ({
+      name,
+      status: name === current && actual?.name === name ? actual.status : 'unloaded',
+    }));
+  };
 
   const waitForInference = async (timeoutMs?: number): Promise<void> => {
     const deadline = timeoutMs === undefined ? undefined : Date.now() + timeoutMs;
@@ -346,18 +360,18 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       await waitForInference(config.timeouts.modelMs);
       if (!ready) throw new Error('Manager is shutting down');
       phase('checking_model_catalog');
-      const models = await llama.listModels();
-      const target = runner.resolveTarget(models, modelId);
+      const models = await listRoutedModels();
+      const target = runner.resolveTarget(models, modelId ?? strataProcess?.currentModel ?? config.strata?.defaultModel);
       if (!target) throw new Error('No llama-server model is available');
-      if (models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
+      if (!strataProcess && models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
       if (recoveryRunId) await runner.markStrataRecoveryAttempted(recoveryRunId);
       op.model = target.name;
       if (reset || target.status !== 'loaded') {
         const queue = await comfy.queue();
         if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
+        if (strataProcess && strataProcess.currentModel !== target.name) await strataProcess.stop();
         if (reset && target.status === 'loaded') {
-          phase('llama_unload');
-          await llama.unload(target.name);
+          phase('llama_unload'); await llama.unload(target.name);
         }
         phase('freeing_comfyui');
         await comfy.free();
@@ -365,6 +379,8 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         await waitForVramRelease(reset ? config.minFreeMiB : undefined);
       }
       phase('llama_load');
+      if (!ready) throw new Error('Manager is shutting down');
+      await strataProcess?.start(target.name);
       await runner.connect(target.name);
       if (strataHandoff?.model === target.name) strataHandoff.needsReset = false;
       else strataHandoff = undefined;
@@ -408,23 +424,35 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     let handoff = strataHandoff;
     inFlight++;
     try {
-      // An inference request can implicitly load Strata. Only explicit manager
-      // operations may load it, after checking ComfyUI and freeing its VRAM.
+      let rawBody: string | undefined;
+      // Only explicit manager operations may load Strata after freeing ComfyUI VRAM.
       if (strata) {
+        if (strataProcess && !strataProcess.currentModel) {
+          sendError(res, 503, 'Managed Strata is offline. Connect a model through /comfy first'); return;
+        }
         const [model] = await llama.listModels();
-        if (model?.status !== 'loaded') {
+        if (model?.status !== 'loaded' || (strataProcess && model.name !== strataProcess.currentModel)) {
           sendError(res, 503, 'Strata model is not loaded. Connect it through /comfy first'); return;
+        }
+        if (strataProcess) {
+          const body = await readJson(req);
+          if (!record(body)) { sendError(res, 400, 'Inference request must be a JSON object'); return; }
+          if (body.model !== undefined && body.model !== model.name) {
+            sendError(res, 409, 'Requested model is not connected. Connect it through /comfy first'); return;
+          }
+          rawBody = JSON.stringify(body);
         }
         if (handoff && model.name !== handoff.model) handoff = undefined;
       }
       const observedHandoff = handoff;
-      await forward(req, res, config.llamaServerUrl, path, true, undefined, observedHandoff && (() => handleStrataEngineDeath(observedHandoff)));
+      await forward(req, res, config.llamaServerUrl, path, true, rawBody, observedHandoff && (() => handleStrataEngineDeath(observedHandoff)));
     }
     finally { endInference(); }
   };
 
   const modelOperation = async (operation: 'load' | 'unload', name: unknown, res: ServerResponse): Promise<void> => {
     if (typeof name !== 'string' || !name.trim()) { sendError(res, 400, 'model is required'); return; }
+    if (config.strata && !Object.hasOwn(config.strata.models, name)) { sendError(res, 400, 'Unknown managed Strata model'); return; }
     if (transition || runner.isBusy) { sendError(res, 409, `Cannot ${operation} llama.cpp model "${name}": ${activeOperationDetail()}`); return; }
     transition = 'model'; acceptingInference = false;
     const startedAt = Date.now();
@@ -438,10 +466,11 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         const runState = await runner.status();
         if (runState.state === 'running' || runState.state === 'recovery_required') throw new Error('Recover the active generation before changing models');
         log('info', 'checking_model_catalog');
-        const models = await llama.listModels();
+        const models = await listRoutedModels();
         if (!models.some(model => model.name === name)) throw new Error(`llama-server model not found: ${name}`);
         op.state = 'running'; log('info', 'llama_unload');
-        await waitForInference(); await llama.unload(name);
+        await waitForInference();
+        if (!strataProcess || strataProcess.currentModel === name) await llama.unload(name);
         op.state = 'complete'; op.phase = 'unloaded'; op.elapsedMs = Date.now() - startedAt;
         acceptingInference = true; transition = undefined; sendJson(res, 200, { success: true, model: name, status: 'unloaded' });
       } catch (error) {
@@ -477,10 +506,10 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         const runState = await runner.status();
         if (runState.state === 'running' || runState.state === 'recovery_required') throw new Error('Recover the active generation before changing models');
         log('info', 'checking_model_catalog');
-        const models = await llama.listModels();
+        const models = await listRoutedModels();
         const target = models.find(model => model.name === name);
         if (!target) throw new Error(`llama-server model not found: ${name}`);
-        if (models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
+        if (!strataProcess && models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
         if (target.status !== 'loaded') {
           const queue = await comfy.queue();
           if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
@@ -488,10 +517,15 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         log('info', 'waiting_for_inference');
         await waitForInference();
         if (target.status !== 'loaded') {
+          if (strataProcess && strataProcess.currentModel !== target.name) await strataProcess.stop();
           log('info', 'freeing_comfyui'); await comfy.free();
           log('info', 'waiting_for_vram'); await waitForVramRelease();
         }
-        log('info', `llama_${operation}`); await llama[operation](name);
+        log('info', `llama_${operation}`);
+        if (!ready) throw new Error('Manager is shutting down');
+        await strataProcess?.start(name);
+        if (strataHandoff?.model !== name) strataHandoff = undefined;
+        await llama[operation](name);
         op.state = 'complete'; op.phase = operation === 'load' ? 'loaded' : 'unloaded'; op.elapsedMs = Date.now() - startedAt;
         acceptingInference = true; transition = undefined; log('info', 'complete');
       } catch (error) {
@@ -598,6 +632,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           sendJson(res, state.state === 'complete' ? 200 : 202, { ...publicState(state), inferenceRequests: inFlight, vram: await vram?.read().catch(() => undefined) }); return;
         }
         if (transition || runner.isBusy) { sendError(res, 409, `A GPU operation is already active (${activeOperationDetail()})`); return; }
+        if (strataProcess && !strataProcess.currentModel) {
+          sendError(res, 409, 'Connect a managed Strata model before generating'); return;
+        }
         modelOperationState = undefined;
         transition = 'generation'; acceptingInference = false;
         logger.log('info', `inference paused run=${body.id}`);
@@ -702,7 +739,12 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         modelOperationState = undefined;
         transition = 'generation'; acceptingInference = false;
         logger.log('info', `recovery begin run=${current.state === 'idle' ? 'none' : current.id}`);
-        const task = runner.recover();
+        const task = (async () => {
+          if (strataProcess && current.state === 'recovery_required' && current.model) {
+            await strataProcess.start(current.model);
+          }
+          return runner.recover();
+        })();
         void task.then(async state => { logger.log('info', `recovery complete run=${state.id} state=${state.state}`); await updateGate(state); }).catch(error => { logger.log('error', `recovery failed: ${safeError(error)}`); acceptingInference = false; transition = undefined; });
         sendJson(res, 202, await stateWithMetrics()); return;
       }
@@ -712,6 +754,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           sendError(res, 400, 'Expected { modelId?, operationId? }'); return;
         }
         const modelId = typeof body.modelId === 'string' ? body.modelId : undefined;
+        if (config.strata && body.modelId !== undefined && (!modelId || !Object.hasOwn(config.strata.models, modelId))) {
+          sendError(res, 400, 'Unknown managed Strata model'); return;
+        }
         const operationId = typeof body.operationId === 'string' ? body.operationId : undefined;
         const previous = operationId && recentConnections.get(operationId);
         if (previous) {
@@ -741,29 +786,36 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         if (!record(body)) { sendError(res, 400, 'Expected a model name'); return; }
         await modelOperation(llamaPath.endsWith('/load') ? 'load' : 'unload', body.model, res); return;
       }
-      const catalogOperation = llamaPath === '/models' && modelOperationState && (modelOperationState.operation === 'load' || modelOperationState.operation === 'unload') && (
+      const catalogOperation = (llamaPath === '/models' || (config.strata && llamaPath === '/v1/models')) && modelOperationState && (modelOperationState.operation === 'load' || modelOperationState.operation === 'unload') && (
         ['accepted', 'running'].includes(modelOperationState.state) || (modelOperationState.state === 'failed' && modelOperationState.operation === 'load')
       ) ? modelOperationState : undefined;
       if (req.method === 'GET' && (catalogOperation || (strata && (llamaPath === '/models' || llamaPath === '/v1/models')))) {
         const operation = catalogOperation;
-        const upstream = await fetchImpl(withPrefix(config.llamaServerUrl, `${llamaPath}${url.search}`), {
-          headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined,
-          redirect: 'error', signal: AbortSignal.timeout(config.timeouts.requestMs),
-        });
-        const raw = await upstream.text();
-        if (!upstream.ok) { res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' }); res.end(raw); return; }
         let payload: any;
-        try { payload = JSON.parse(raw); } catch { throw new Error('llama-server returned invalid model catalog JSON'); }
+        if (strataProcess) {
+          const models = await listRoutedModels();
+          payload = { object: 'list', data: models.map(({ name, status }) => ({
+            id: name, object: 'model', name, status: { value: status },
+          })) };
+        } else {
+          const upstream = await fetchImpl(withPrefix(config.llamaServerUrl, `${llamaPath}${url.search}`), {
+            headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined,
+            redirect: 'error', signal: AbortSignal.timeout(config.timeouts.requestMs),
+          });
+          const raw = await upstream.text();
+          if (!upstream.ok) { res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json' }); res.end(raw); return; }
+          try { payload = JSON.parse(raw); } catch { throw new Error('llama-server returned invalid model catalog JSON'); }
+        }
         const rows = Array.isArray(payload) ? payload : Array.isArray(payload?.models) ? payload.models : payload?.data;
         if (!Array.isArray(rows)) throw new Error('llama-server returned no model catalog');
-        if (strata) {
+        if (strata && !strataProcess) {
           const [model] = await llama.listModels();
           if (!model) throw new Error('Strata did not report a model');
           const entry = rows.find((row: any) => row?.id === model.name);
           rows.splice(0, rows.length, { ...entry, id: model.name, name: model.name, status: { value: model.status } });
         }
         if (!operation) { sendJson(res, 200, payload); return; }
-        if (modelOperationState !== operation) { sendJson(res, 200, payload); return; }
+        if (modelOperationState !== operation || operation.state === 'complete') { sendJson(res, 200, payload); return; }
         const existing = rows.find((row: any) => (row?.name ?? row?.id) === operation.model);
         const status = operation.state === 'failed' ? 'unloaded' : operation.operation === 'load' ? 'loading' : 'unloading';
         if (!existing) rows.push({ id: operation.model, name: operation.model, status: { value: status } });
@@ -806,31 +858,40 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     server,
     async start() {
       logger.log('info', `manager starting listen=${config.listenHost}:${config.listenPort} llama=${safeEndpoint(config.llamaServerUrl)} comfyui=${safeEndpoint(config.comfyuiUrl)}`);
-      if (!vram) vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });
-      if (strata) {
-        await llama.verifyStrataLifecycle();
-      } else {
-        const response = await fetchImpl(`${config.llamaServerUrl}/props`, {
-          headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined,
-          signal: AbortSignal.timeout(config.timeouts.requestMs),
-        });
-        const props = await readResponse(response);
-        if (dependencies.verifyAutoload !== false && (!record(props) || props.models_autoload !== false)) {
-          throw new Error('llama-server router must run with --no-models-autoload');
+      try {
+        const state = await runner.status();
+        if (config.strata && strataProcess) {
+          // Recovery must reload the model saved with the interrupted job.
+          const resumeModel = state.state === 'running' || state.state === 'recovery_required' ? state.model : undefined;
+          await strataProcess.start(resumeModel ?? config.strata.defaultModel);
         }
+        if (!vram) vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });
+        if (strata) {
+          if (!strataProcess) await llama.verifyStrataLifecycle();
+        } else {
+          const response = await fetchImpl(`${config.llamaServerUrl}/props`, {
+            headers: config.llamaApiKey ? { authorization: `Bearer ${config.llamaApiKey}` } : undefined,
+            signal: AbortSignal.timeout(config.timeouts.requestMs),
+          });
+          const props = await readResponse(response);
+          if (dependencies.verifyAutoload !== false && (!record(props) || props.models_autoload !== false)) {
+            throw new Error('llama-server router must run with --no-models-autoload');
+          }
+        }
+        if (state.state === 'running') await runner.markInterrupted();
+        const recoveredState = await runner.status();
+        acceptingInference = recoveredState.state === 'idle' || ['complete', 'failed', 'cancelled'].includes(recoveredState.state);
+        trackStrataHandoff(recoveredState);
+        ready = true;
+        server.listen(config.listenPort, config.listenHost);
+        await once(server, 'listening');
+        const boundAddress = server.address();
+        logger.log('info', `manager ready listen=${config.listenHost}:${boundAddress && typeof boundAddress !== 'string' ? boundAddress.port : config.listenPort}`);
+      } catch (error) {
+        ready = false;
+        await strataProcess?.stop().catch(() => undefined);
+        throw error;
       }
-      const state = await runner.status();
-      if (state.state === 'running') {
-        await runner.markInterrupted();
-      }
-      const recoveredState = await runner.status();
-      acceptingInference = recoveredState.state === 'idle' || ['complete', 'failed', 'cancelled'].includes(recoveredState.state);
-      trackStrataHandoff(recoveredState);
-      ready = true;
-      server.listen(config.listenPort, config.listenHost);
-      await once(server, 'listening');
-      const boundAddress = server.address();
-      logger.log('info', `manager ready listen=${config.listenHost}:${boundAddress && typeof boundAddress !== 'string' ? boundAddress.port : config.listenPort}`);
     },
     async close() {
       logger.log('info', 'manager shutting down');
@@ -839,6 +900,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       ready = false;
       server.closeAllConnections();
       if (server.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      await strataProcess?.stop();
     },
   };
 }
@@ -846,14 +908,23 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
 async function run(): Promise<void> {
   const options = parseManagerArgs(process.argv.slice(2));
   if (options.help) {
-    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llm-backend BACKEND    llama.cpp or strata (default llama.cpp)\n  --llama-url URL           LLM server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --lora-directory DIR      Save LoRA downloads into DIR (auto-detected by default)\n  --lora-max-bytes BYTES    Maximum LoRA download size (default 1073741824)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nLoRA downloads are enabled by default; set loraDownloadsEnabled to false in JSON config to disable.\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
+    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llm-backend BACKEND    llama.cpp or strata (default llama.cpp)\n  --llama-url URL           LLM server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --lora-directory DIR      Save LoRA downloads into DIR (auto-detected by default)\n  --lora-max-bytes BYTES    Maximum LoRA download size (default 1073741824)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nManaged Strata startup and model arguments are configured in the JSON strata section.\nLoRA downloads are enabled by default; set loraDownloadsEnabled to false in JSON config to disable.\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
   }
   const config = loadManagerConfig(options.configFile, process.cwd(), options.overrides);
   const vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });
   const manager = createManager(config, { vram });
+  // A managed server may spend several seconds starting before we listen.
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    void manager.close().then(() => process.exit(0), () => {
+      process.stderr.write(`Manager shutdown failed\n`);
+      process.exit(1);
+    });
+  };
+  process.on('SIGINT', stop); process.on('SIGTERM', stop);
   await manager.start();
-  const stop = () => { void manager.close().finally(() => process.exit(0)); };
-  process.once('SIGINT', stop); process.once('SIGTERM', stop);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -111,3 +111,60 @@ test('standalone cancellation of a recovered prompt reopens inference after clea
     assert.equal((await fetch(`${base}/llama/v1/chat/completions`, { method: 'POST', body: '{}' })).status, 200);
   } finally { await manager.close(); await rm(cwd, { recursive: true, force: true }); }
 });
+
+test('managed Strata starts the interrupted model instead of the default for recovery', async () => {
+  await mkdir('work', { recursive: true });
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'managed-restart-'));
+  const { createServer } = await import('node:net');
+  const socket = createServer();
+  await new Promise<void>(resolve => socket.listen(0, '127.0.0.1', resolve));
+  const address = socket.address(); assert.ok(address && typeof address !== 'string');
+  await new Promise<void>(resolve => socket.close(() => resolve()));
+  const program = `
+    let loaded = false;
+    require('node:http').createServer((req, res) => {
+      if (req.url === '/v1/load') loaded = true;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({service:'strata', auto_load:true, model:process.argv[1], loaded}));
+    }).listen(${address.port}, '127.0.0.1');
+  `;
+  const config = parseManagerConfig({
+    stateDir: cwd, llmBackend: 'strata', llamaServerUrl: `http://127.0.0.1:${address.port}`,
+    logLevel: 'silent', timeouts: { pollMs: 5 },
+    strata: {
+      processManagement: 'managed', command: process.execPath, defaultModel: 'a',
+      args: ['-e', program], startupTimeoutMs: 5000, stopTimeoutMs: 1000,
+      models: { a: { args: ['a'] }, b: { args: ['b'] } },
+    },
+  }, cwd, {});
+  await writeFile(join(cwd, 'runner-state.json'), JSON.stringify({
+    version: 1, id: 'interrupted', phase: 'generating', state: 'running', model: 'b', completed: [],
+    updatedAt: Date.now(), comfyuiUrl: config.comfyuiUrl, llamaServerUrl: config.llamaServerUrl,
+    snapshot: [{ name: 'b', status: 'loaded' }], workflows: [{ '1': { class_type: 'Fixture', inputs: {} } }],
+    index: 0, promptId: 'existing',
+  }));
+  const manager = createManager({ ...config, listenPort: 0 }, {
+    comfy: {
+      async queue() { return { running: [], pending: [] }; },
+      async wait(promptId: string) { return { promptId, outputs: [] }; },
+      async free() {},
+    } as unknown as ComfyClient,
+    vram: { async read() { return undefined; }, async waitForRelease() { throw new Error('unexpected'); } },
+  });
+  try {
+    await manager.start();
+    const bound = manager.server.address(); assert.ok(bound && typeof bound !== 'string');
+    const base = `http://127.0.0.1:${bound.port}`;
+    const health = async () => (await fetch(config.llamaServerUrl + '/health')).json();
+    assert.equal((await health()).model, 'b');
+    assert.equal((await health()).loaded, false);
+    const response = await fetch(base + '/recover', { method: 'POST', body: JSON.stringify({ id: 'interrupted' }) });
+    assert.equal(response.status, 202);
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline && (await (await fetch(base + '/status')).json()).state !== 'complete') {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal((await health()).loaded, true);
+    assert.equal((await (await fetch(base + '/status')).json()).state, 'complete');
+  } finally { await manager.close(); await rm(cwd, { recursive: true, force: true }); }
+});

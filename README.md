@@ -65,7 +65,9 @@ AMDではGPU指定に`"gpu": "card1"`、NVIDIAではインデックスやUUIDを
 
 llama-serverやComfyUI自身に認証を設定した場合、ホスト側の`LLAMA_API_KEY`・`COMFYUI_API_KEY`にそれぞれ設定します。
 
-### Strataを使う場合
+### Strataを外部で起動する場合（既定）
+
+複数モデルを切り替える場合は、次節の子プロセス管理を選べます。`strata` を省略するか、`"strata": { "processManagement": "external" }` を指定すると、従来どおり外部のStrataに接続します。
 
 [Niko1221/Strata](https://github.com/Niko1221/Strata) の推論サーバーをモデル未ロードの状態で起動します。`terminal/serve/server.py` を直接起動する場合は `--lazy` を指定します。`strata launch` を使う場合は、モデル設定JSONまたは `run-defaults.json` に `"lazy_load": true` を設定します。[Strataの起動設定](https://github.com/Niko1221/Strata/blob/main/docs/TERMINAL_LAUNCH.md#defaults-for-every-launch)
 
@@ -76,6 +78,54 @@ llama-serverやComfyUI自身に認証を設定した場合、ホスト側の`LLA
 pi-webでは、既存の `llama.cpp` プロバイダーのBase URLに `http://HOST:8090/llama/v1`、`/comfy` の接続先に `http://HOST:8090` を設定します。Strataが公開するモデルIDを選び、初回は `/comfy` →「LLMを接続（現在のモデル）」でロードします。以降は画像生成の前にモデルをアンロードし、生成後に再ロードします。pi-webからマネージャーへの認証には `COMFY_MANAGER_TOKEN` を使います。
 
 マネージャーが生成後のモデル復元や推論で Strata のエンジン停止を確認した場合は、その生成からの切り替えにつき一度だけモデルの復旧を試みます。復旧中は新規推論を待たせず一時的に拒否します。失敗した推論は、復旧が完了してから再実行してください。自動復旧に失敗した場合は `/comfy` でエラーを確認し、「LLMを接続（現在のモデル）」または「生成の待機・復旧を続ける」を選びます。
+
+### Strataを子プロセスとして起動してモデルを切り替える場合
+
+#### 初回設定
+
+GPUホストでComfyUIを起動し、同じポートを使う外部のStrataは停止します。マネージャーが管理するStrataは同時に1プロセスです。
+
+リポジトリのルートで[設定例](examples/manager.strata-managed.json)をコピーします。既に `manager.json` がある場合は、既存の認証・VRAM設定を残し、設定例の `llmBackend`、`llamaServerUrl`、`strata` を反映してください。
+
+```bash
+cp -n examples/manager.strata-managed.json manager.json
+```
+
+`manager.json` を編集します。
+
+1. `strata.command` にPython実行ファイル、`cwd` にStrataのディレクトリを指定します。マネージャーが起動から終了まで管理できるよう、フォアグラウンドで動く [server.py](https://github.com/Niko1221/Strata/blob/main/terminal/serve/server.py) を使います。同じポートで別のStrataを起動しないでください。
+2. `args` のホスト・ポートを `llamaServerUrl` と一致させます。接続先はローカルのHTTPルートです。`--lazy` と `--idle-unload 0` を指定し、起動直後はモデル未ロードにします。認証を使う場合はStrata用の `STRATA_API_KEY` とマネージャー用の `LLAMA_API_KEY` に同じ値を設定します。
+3. `profiles` の `--config` のパスを実際のStrataエンジン設定JSONに変更します。`models` のキーには各サーバーが `/health` の `model` で返すIDを使い、`defaultModel` に起動時のIDを指定します。
+
+#### 起動とモデル切替
+
+GPUホストでマネージャーを起動します。
+
+```bash
+npm run build
+npm run manager -- --config manager.json
+```
+
+1. pi-webの `llama.cpp` プロバイダーのBase URLに `http://HOST:8090/llama/v1`、`/comfy` の接続先に `http://HOST:8090` を設定します。`HOST` はGPUホストのアドレスです。同じマシンで使う場合は `127.0.0.1` を指定します。
+2. 起動直後は `defaultModel` のサーバーだけが動作し、LLMは未ロードです。pi-webで `model-a` を選び、`/comfy` →「LLMを接続（現在のモデル）」でロードします。
+3. `model-b` に切り替えるには、pi-webで `model-b` を選んで同じ接続操作を行います。推論リクエストだけでは切り替わりません。生成中は完了を待ってから操作してください。
+4. `/comfy status` で接続結果を確認します。終了するときはマネージャーの端末で Ctrl+C を押します。
+
+#### モデルの追加と起動引数
+
+例えば3つ目のモデルを追加するには、`strata.profiles` に `"c": ["--config", "/opt/Strata/configs/model-c.json"]`、`strata.models` に `"model-c": { "preset": "single", "profile": "c" }` を追加し、マネージャーを再起動します。モデル固有の引数だけで起動できる場合は `preset` と `profile` を省略できます。
+
+**引数の指定順**は `strata.args` → `presets[モデルのpreset]` → `profiles[モデルのprofile]` → モデル個別の `args` です。各配列は1要素が1引数です。シェル展開や重複フラグの削除はしません。設定例の `model-b` では共通引数に `--parallel 1`、`--config /opt/Strata/configs/model-b.json`、`--strict-model` が順に加わります。
+
+`presets` と `profiles` はマネージャー内で再利用する引数セットです。[strata launch](https://github.com/Niko1221/Strata/blob/main/docs/TERMINAL_LAUNCH.md) の保存済みプリセット名を自動検索する機能はありません。既存の設定を利用するには、対応するエンジン設定JSONを `--config` で指定してください。起動コマンドと引数はホスト側の信頼できる設定ファイルだけで管理してください。
+
+別モデルに接続するときだけ旧サーバーを終了し、同じポートで新しいサーバーを起動します。画像・動画生成の前後は同じプロセスに対してアンロードと再ロードを行います。`startupTimeoutMs` と `stopTimeoutMs` で起動待ちと終了待ちの時間をミリ秒で設定できます。マネージャーの通常終了時には子プロセスも終了します。
+
+#### 起動や切替に失敗した場合
+
+- **起動できない場合**はマネージャーの端末でエラーを確認します。ポートが使用中なら、既存サーバーを停止するか、`llamaServerUrl` と `--port` を一緒に変更してください。
+- **切替先が起動しない場合**は `/comfy status` を確認します。旧モデルには自動で戻らないため、元のモデルを選んでもう一度接続してください。設定ファイルを修正した場合はマネージャーを再起動します。
+- **生成中にマネージャーが停止した場合**は、再起動時に保存済みのモデルIDが `defaultModel` より優先されます。そのモデルの設定を残したまま、`/comfy` →「生成の待機・復旧を続ける」を選んでください。
 
 ## 管理プロセスのログ
 

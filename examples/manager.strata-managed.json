@@ -1,0 +1,28 @@
+{
+  "llmBackend": "strata",
+  "llamaServerUrl": "http://127.0.0.1:8080",
+  "comfyuiUrl": "http://127.0.0.1:8188",
+  "strata": {
+    "processManagement": "managed",
+    "command": "/opt/Strata/.venv/bin/python",
+    "cwd": "/opt/Strata",
+    "defaultModel": "model-a",
+    "startupTimeoutMs": 120000,
+    "stopTimeoutMs": 15000,
+    "args": [
+      "terminal/serve/server.py", "--engine", "strata",
+      "--host", "127.0.0.1", "--port", "8080", "--lazy", "--idle-unload", "0"
+    ],
+    "presets": {
+      "single": ["--parallel", "1"]
+    },
+    "profiles": {
+      "a": ["--config", "/opt/Strata/configs/model-a.json"],
+      "b": ["--config", "/opt/Strata/configs/model-b.json"]
+    },
+    "models": {
+      "model-a": { "preset": "single", "profile": "a" },
+      "model-b": { "preset": "single", "profile": "b", "args": ["--strict-model"] }
+    }
+  }
+}

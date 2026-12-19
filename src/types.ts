@@ -28,6 +28,7 @@ export interface HostConfig {
 }
 export interface ManagerConfig extends HostConfig {
   llmBackend?: 'llama.cpp' | 'strata';
+  strata?: ManagedStrataConfig;
   listenHost: string;
   listenPort: number;
   gpu?: string;
@@ -37,5 +38,14 @@ export interface ManagerConfig extends HostConfig {
   loraDownloadsEnabled: boolean;
   loraDirectory?: string;
   loraMaxBytes: number;
+}
+export interface ManagedStrataConfig {
+  processManagement: 'managed';
+  command: string;
+  cwd: string;
+  defaultModel: string;
+  startupTimeoutMs: number;
+  stopTimeoutMs: number;
+  models: Record<string, { args: string[] }>;
 }
 export class OutcomeUnknown extends Error { override name = 'OutcomeUnknown'; }
