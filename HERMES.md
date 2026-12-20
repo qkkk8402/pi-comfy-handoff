@@ -46,7 +46,7 @@ timeouts:
 
 ## 初回接続と生成
 
-Hermes を再起動し、プロンプトを送る前に `/comfy connect`、続けて `/comfy status` を実行します。モデルが未ロードで起動が難しいときは、下記の端末用コマンドから先に接続できます。ツールが表示されなければ `hermes plugins list` と `hermes tools` で有効化とツールセット `comfy_handoff` を確認します。
+通常はHermesを再起動した後、そのままプロンプトを送れます。LLMが未ロードなら、最初の推論要求時にmanagerが選択モデルへ接続し、ロード完了後に要求を転送します。同一モデルへの同時初回要求は接続操作へ合流します。初回接続に失敗した場合や、手動アンロード後は `/comfy connect` を実行し、必要に応じて `/comfy status` で結果を確認してください。接続中に別モデルを指定した推論は拒否されるため、モデル切替には `/comfy connect` を使います。モデルが未ロードで起動が難しいときは、下記の端末用コマンドから接続できます。ツールが表示されなければ `hermes plugins list` と `hermes tools` で有効化とツールセット `comfy_handoff` を確認します。
 
 例えばプロジェクトに API 形式の portrait.json を置き、「comfy_workflow で portrait.json を検証し、問題がなければ comfy_generate で生成して保存先を教えて」と依頼します。
 
@@ -60,7 +60,7 @@ Hermes を再起動し、プロンプトを送る前に `/comfy connect`、続�
 |---|---|
 | `/comfy-status` | ターンの実行中にも状態を確認。3 秒で応答がない場合は再試行 |
 | `/comfy status` | manager の現在の状態、実行 ID、処理段階を確認 |
-| `/comfy connect` | 設定された LLM をロードし、接続結果を確認 |
+| `/comfy connect` | 設定された LLM をロードし、接続結果を確認。初回自動接続の失敗後や手動アンロード後の再接続にも使う |
 | `/comfy resume` | このプロジェクトの待機・ダウンロードを再開 |
 | `/comfy cancel <id>` | 指定した実行のホスト生成を取り消す |
 | `/comfy recover <id>` | recovery_required の実行で manager の復旧処理を開始 |

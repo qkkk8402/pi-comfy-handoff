@@ -43,7 +43,7 @@ model:
 
 ## 生成と復旧
 
-- 初回は/comfy connect で POST /connect に modelId と operationId を渡す。即時完了または GET /status?operationId=... の modelOperation 完了を確認してから推論する。未ロード時にも使えるよう同じ操作を Node CLI から直接実行可能にする。
+- 未ロード状態で最初の推論要求を受けたとき、manager が選択モデルへの接続を開始し、ロード完了後に保留要求を転送する。同一モデルへの同時要求は1つの接続操作へ合流し、接続中の別モデル要求は拒否する。初回接続失敗後と手動アンロード後は自動再試行せず、/comfy connect（またはNode CLIのconnect）による明示接続を必要とする。接続操作は POST /connect に modelId と operationId を渡し、即時完了または GET /status?operationId=... の modelOperation 完了を確認する。
 - 生成前にワークフローを展開し、実行 ID を発行して永続化する。接続先とプロジェクトを区別して記録し、並行呼び出しには排他的なファイル作成を使う。既存の未解決記録があれば新規投入を止める。別クライアントとの競合は manager の 409 に従う。
 - POST /generate に {id, modelId, workflows} を送る。modelId は復元する LLM の ID。ComfyUI のチェックポイントとは別に扱う。manager の /comfy 配下は object_info、upload/image、view のみ公開される。直接 /prompt へ送信しない。
 - 受理応答ではツールを終了しない。短い HTTP 要求で GET /status を繰り返し、毎回 id を照合する。生成中は LLM が退避しているため、待機を LLM の次のターンに依存させない。終端状態 complete、failed、cancelled で completed 内の出力を /comfy/view から取得し、取得済み記録を更新する。部分成功も返す。

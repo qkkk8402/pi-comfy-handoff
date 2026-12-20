@@ -29,7 +29,7 @@ async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boolean): 
   throw new Error('Timed out waiting for managed model operation');
 }
 
-test('managed model catalog, explicit switch, and inference stay on the selected profile', async () => {
+test('first inference connects an unloaded managed model and later requests cannot switch it', async () => {
   await mkdir('work', { recursive: true });
   const cwd = await mkdtemp(join(process.cwd(), 'work', 'managed-routing-'));
   const port = await freePort();
@@ -89,6 +89,15 @@ test('managed model catalog, explicit switch, and inference stay on the selected
     const connect = (modelId: string) => fetch(`${base}/connect`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ modelId }),
     });
+    // The default profile is configured but not loaded. A first request for a
+    // different configured profile should perform the normal Comfy/VRAM handoff.
+    const inferB = () => fetch(`${base}/llama/v1/chat/completions`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'b', messages: [] }),
+    });
+    const initialResponses = await Promise.all([inferB(), inferB()]);
+    assert.deepEqual(initialResponses.map(response => response.status), [200, 200]);
+    assert.deepEqual(await Promise.all(initialResponses.map(async response => (await response.json() as { model: string }).model)), ['b', 'b']);
+    assert.deepEqual(events, ['comfy-free', 'vram-ready']);
     assert.equal((await connect('a')).status, 200);
     events.length = 0;
 
@@ -100,6 +109,7 @@ test('managed model catalog, explicit switch, and inference stay on the selected
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'b', messages: [] }),
     });
     assert.equal(wrongModel.status, 409);
+    assert.deepEqual(events, [], 'a request for another model must not trigger a switch');
 
     const switchResponse = await fetch(`${base}/llama/models/load`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'b' }),
@@ -117,6 +127,17 @@ test('managed model catalog, explicit switch, and inference stay on the selected
     });
     assert.equal(inference.status, 200);
     assert.equal((await inference.json() as { model: string }).model, 'b');
+
+    const unload = await fetch(`${base}/llama/models/unload`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'b' }),
+    });
+    assert.ok([200, 202].includes(unload.status));
+    await waitFor(async () => await (await fetch(`${base}/status`)).json() as any,
+      value => value.modelOperation?.state === 'complete');
+    const afterManualUnload = await inferB();
+    assert.equal(afterManualUnload.status, 503);
+    const catalogAfterUnload = await (await fetch(`${base}/llama/v1/models`)).json() as { data: Array<{ id: string; status: { value: string } }> };
+    assert.equal(catalogAfterUnload.data.find(row => row.id === 'b')?.status.value, 'unloaded');
 
     assert.equal((await connect('unknown')).status, 400);
     assert.equal((await connect('broken')).status, 502);

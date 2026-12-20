@@ -62,7 +62,7 @@ class HttpError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-async function readJson(req: IncomingMessage): Promise<unknown> {
+async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
@@ -71,7 +71,12 @@ async function readJson(req: IncomingMessage): Promise<unknown> {
     if (size > BODY_LIMIT) throw new Error('Request body exceeds 10 MiB');
     chunks.push(data);
   }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+async function readJson(req: IncomingMessage): Promise<unknown> {
+  const raw = await readBody(req);
+  try { return JSON.parse(raw); }
   catch { throw new Error('Request body must be valid JSON'); }
 }
 
@@ -240,8 +245,10 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   let inFlight = 0;
   let loraDownloadActive = false;
   let transition: 'generation' | 'model' | undefined;
+  let autoConnectAvailable = true;
   const getTransition = (): 'generation' | 'model' | undefined => transition;
   let modelOperationState: ModelOperation | undefined;
+  let automaticConnection: { modelId: string; task: Promise<void> } | undefined;
   let strataHandoff: { runId: string; model: string; attempted: boolean; needsReset: boolean } | undefined;
   const recentConnections = new Map<string, { requestedModel?: string; operation: ModelOperation }>();
   let ready = false;
@@ -415,45 +422,70 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   };
 
   const proxyInference = async (req: IncomingMessage, res: ServerResponse, path: string): Promise<void> => {
-    if (!ready || !acceptingInference || transition || !authMatches(req, config.token)) {
-      sendError(res, 503, !transition && modelOperationState?.state === 'failed' && modelOperationState.operation === 'recover'
-        ? 'Strata automatic recovery failed. Reconnect the model through /comfy.'
-        : `LLM inference is paused while GPU models are switching${transition ? ` (${activeOperationDetail()})` : ''}`);
-      return;
+    const paused = () => sendError(res, 503, !transition && modelOperationState?.state === 'failed'
+      ? 'Model operation failed. Reconnect the model through /comfy.'
+      : `LLM inference is paused while GPU models are switching${transition ? ` (${activeOperationDetail()})` : ''}`);
+    if (!ready || (!automaticConnection && (!acceptingInference || transition))) return paused();
+
+    const rawBody = await readBody(req);
+    let body: unknown;
+    try { body = JSON.parse(rawBody); }
+    catch { throw new HttpError(400, 'Inference request must be valid JSON'); }
+    if (!record(body)) throw new HttpError(400, 'Inference request must be a JSON object');
+    const requested = body.model;
+    if (requested !== undefined && (typeof requested !== 'string' || !requested.trim())) throw new HttpError(400, 'Invalid model');
+    const conflict = () => sendError(res, 409, 'Requested model is not connected. Connect it through /comfy first');
+
+    // Join before consulting the catalog: a managed Strata child may be restarting.
+    // Check again after the read since another request can reserve the gate meanwhile.
+    if (!ready || (!automaticConnection && (!acceptingInference || transition))) return paused();
+    const previous = modelOperationState;
+    const models = automaticConnection ? [] : await listRoutedModels();
+    const pending = automaticConnection;
+    if (pending) {
+      if (requested && requested !== pending.modelId) return conflict();
+      await pending.task;
+    } else {
+      if (!ready || !acceptingInference || transition) return paused();
+      const catalog = previous === modelOperationState ? models : await listRoutedModels();
+      const loaded = catalog.filter(model => model.status === 'loaded');
+      if (loaded.length) {
+        if (requested && !loaded.some(model => model.name === requested)) return conflict();
+        autoConnectAvailable = false;
+      } else {
+        if (!autoConnectAvailable) {
+          sendError(res, 503, 'No model is connected. Connect a model through /comfy first'); return;
+        }
+        if (runner.isBusy || transition || !acceptingInference || !ready) return paused();
+        if (catalog.some(model => model.status !== 'unloaded')) return paused();
+        let target;
+        try { target = runner.resolveTarget(catalog, requested ?? strataProcess?.currentModel ?? config.strata?.defaultModel); }
+        catch (error) { throw new HttpError(400, redactClientError(error)); }
+        if (!target) throw new HttpError(400, 'No model is available');
+        autoConnectAvailable = false;
+        const op = reserveModelConnection('connect', target.name);
+        const task = runModelConnection(op, target.name).finally(() => { automaticConnection = undefined; });
+        automaticConnection = { modelId: target.name, task };
+        await task;
+      }
     }
-    let handoff = strataHandoff;
+
+    // The connection itself waits for in-flight requests to drain.
+    if (!ready || !acceptingInference || transition) return paused();
+    if (res.destroyed) return;
+    const handoff = strataHandoff;
     inFlight++;
     try {
-      let rawBody: string | undefined;
-      // Only explicit manager operations may load Strata after freeing ComfyUI VRAM.
-      if (strata) {
-        if (strataProcess && !strataProcess.currentModel) {
-          sendError(res, 503, 'Managed Strata is offline. Connect a model through /comfy first'); return;
-        }
-        const [model] = await llama.listModels();
-        if (model?.status !== 'loaded' || (strataProcess && model.name !== strataProcess.currentModel)) {
-          sendError(res, 503, 'Strata model is not loaded. Connect it through /comfy first'); return;
-        }
-        if (strataProcess) {
-          const body = await readJson(req);
-          if (!record(body)) { sendError(res, 400, 'Inference request must be a JSON object'); return; }
-          if (body.model !== undefined && body.model !== model.name) {
-            sendError(res, 409, 'Requested model is not connected. Connect it through /comfy first'); return;
-          }
-          rawBody = JSON.stringify(body);
-        }
-        if (handoff && model.name !== handoff.model) handoff = undefined;
-      }
-      const observedHandoff = handoff;
-      await forward(req, res, config.llamaServerUrl, path, true, rawBody, observedHandoff && (() => handleStrataEngineDeath(observedHandoff)));
-    }
-    finally { endInference(); }
+      await forward(req, res, config.llamaServerUrl, path, true, rawBody,
+        handoff && (!requested || requested === handoff.model) ? () => handleStrataEngineDeath(handoff) : undefined);
+    } finally { endInference(); }
   };
 
   const modelOperation = async (operation: 'load' | 'unload', name: unknown, res: ServerResponse): Promise<void> => {
     if (typeof name !== 'string' || !name.trim()) { sendError(res, 400, 'model is required'); return; }
     if (config.strata && !Object.hasOwn(config.strata.models, name)) { sendError(res, 400, 'Unknown managed Strata model'); return; }
     if (transition || runner.isBusy) { sendError(res, 409, `Cannot ${operation} llama.cpp model "${name}": ${activeOperationDetail()}`); return; }
+    autoConnectAvailable = false;
     transition = 'model'; acceptingInference = false;
     const startedAt = Date.now();
     const op: ModelOperation = modelOperationState = { id: randomUUID(), operation, model: name, state: 'accepted', phase: 'preparing', startedAt, elapsedMs: 0 };
@@ -632,6 +664,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           sendJson(res, state.state === 'complete' ? 200 : 202, { ...publicState(state), inferenceRequests: inFlight, vram: await vram?.read().catch(() => undefined) }); return;
         }
         if (transition || runner.isBusy) { sendError(res, 409, `A GPU operation is already active (${activeOperationDetail()})`); return; }
+        autoConnectAvailable = false;
         if (strataProcess && !strataProcess.currentModel) {
           sendError(res, 409, 'Connect a managed Strata model before generating'); return;
         }
@@ -736,6 +769,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         const current = await runner.status();
         if (record(body) && typeof body.id === 'string' && current.state !== 'idle' && body.id !== current.id) { sendError(res, 409, 'Unknown job ID'); return; }
         if (transition || runner.isBusy) { sendError(res, 409, `A GPU operation is already active (${activeOperationDetail()})`); return; }
+        autoConnectAvailable = false;
         modelOperationState = undefined;
         transition = 'generation'; acceptingInference = false;
         logger.log('info', `recovery begin run=${current.state === 'idle' ? 'none' : current.id}`);
@@ -764,6 +798,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           sendJson(res, 202, { operationId }); return;
         }
         if (transition || runner.isBusy) { sendError(res, 409, `A GPU operation is already active (${activeOperationDetail()})`); return; }
+        autoConnectAvailable = false;
         const reset = strataHandoff?.needsReset === true && (!modelId || modelId === strataHandoff.model);
         const op = reserveModelConnection('connect', modelId, operationId);
         if (operationId) {
