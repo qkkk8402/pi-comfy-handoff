@@ -512,9 +512,12 @@ test('model load returns acceptance before VRAM wait and retains the GPU gate un
     const cancel = await fetch(`${base}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
     assert.equal(cancel.status, 409);
     release.resolve();
-    for (let i = 0; i < 100 && model !== 'loaded'; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    let complete = await (await fetch(`${base}/status`)).json() as any;
+    for (let i = 0; i < 100 && complete.modelOperation.state === 'running'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 5));
+      complete = await (await fetch(`${base}/status`)).json();
+    }
     assert.equal(model, 'loaded');
-    const complete = await (await fetch(`${base}/status`)).json() as any;
     assert.equal(complete.modelOperation.state, 'complete');
     assert.equal(complete.managerPhase, 'llm_ready');
   } finally {
@@ -557,7 +560,7 @@ test('standalone cancellation holds the GPU gate until persisted-run cleanup fin
     finishCancel.resolve();
     for (let i = 0; i < 100; i++) {
       const state = await (await fetch(`${base}/status`)).json() as any;
-      if (state.state === 'cancelled') { assert.equal(state.managerPhase, 'llm_ready'); return; }
+      if (state.state === 'cancelled' && state.managerPhase === 'llm_ready') return;
       await new Promise(resolve => setTimeout(resolve, 5));
     }
     assert.fail('standalone cancellation should release its gate after cleanup');
@@ -682,7 +685,7 @@ test('unreadable generation journal keeps inference closed but allows explicit r
     let complete = false;
     for (let i = 0; i < 100; i++) {
       const state = await (await fetch(`${base}/status`)).json() as any;
-      if (state.state === 'complete') { assert.equal(state.managerPhase, 'llm_ready'); complete = true; break; }
+      if (state.state === 'complete' && state.managerPhase === 'llm_ready') { complete = true; break; }
       await new Promise(resolve => setTimeout(resolve, 5));
     }
     assert.equal(complete, true);
@@ -711,7 +714,7 @@ test('unreadable generation journal keeps inference closed but allows explicit r
     complete = false;
     for (let i = 0; i < 100; i++) {
       const state = await (await fetch(`${base}/status`)).json() as any;
-      if (state.state === 'complete') { assert.equal(state.managerPhase, 'llm_ready'); complete = true; break; }
+      if (state.state === 'complete' && state.managerPhase === 'llm_ready') { complete = true; break; }
       await new Promise(resolve => setTimeout(resolve, 5));
     }
     assert.equal(complete, true);

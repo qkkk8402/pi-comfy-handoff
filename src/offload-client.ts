@@ -4,7 +4,7 @@ import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import { ManagerHttpError, type ManagerClient, type OffloadState } from './manager-client.js';
 
-export const offloadDescription = 'Temporarily unload the current LLM for foreground GPU work. Plan all tools and arguments in advance. Tools run sequentially on the agent side. Use only tools that can run without this LLM. Avoid background processes. Use comfy_generate separately for ComfyUI. duration_seconds is the time limit after unloading. With no tools, wait the full duration. By default restore on completion and stop on error. If a tool errors while later tools remain, the lease is held instead of restoring: re-send the same tools with resume=<id> and resume_from=<index of the first tool to run> to continue without re-offloading. The lease self-restores at expiry if never resumed.';
+export const offloadDescription = 'Temporarily unload the current LLM for foreground GPU work. Plan all tools and arguments in advance. Tools run sequentially on the agent side. Use only tools that can run without this LLM. Avoid background processes. Use comfy_generate separately for ComfyUI. duration_seconds is the time limit after unloading. With no tools, wait the full duration. By default restore on completion and stop on error. Only set hold_on_error=true if you can resume independently of this LLM. On failure with later tools and sufficient time left, this keeps the model unloaded. If resumable is true, re-send the same tools with resume=<id> and resume_from=<index of the first tool to run> to continue without re-offloading. The lease self-restores at expiry if never resumed.';
 
 export const offloadParameters = Type.Object({
   duration_seconds: Type.Integer({ minimum: 1 }),
@@ -14,6 +14,7 @@ export const offloadParameters = Type.Object({
   }, { additionalProperties: false }), { maxItems: 32 })),
   reload_on_complete: Type.Optional(Type.Boolean()),
   stop_on_error: Type.Optional(Type.Boolean()),
+  hold_on_error: Type.Optional(Type.Boolean()),
   resume: Type.Optional(Type.String({ pattern: '^[a-zA-Z0-9_-]{1,64}$' })),
   resume_from: Type.Optional(Type.Integer({ minimum: 0 })),
 }, { additionalProperties: false });
@@ -129,6 +130,8 @@ export async function runOffload(
       }
     }
     signal?.throwIfAborted();
+    await hooks.validate(tools.slice(startIndex));
+    signal?.throwIfAborted();
     if (args.resume) {
       // The lease was created by an earlier call; the manager state machine owns
       // its expiry, so a lost or already-restored lease is a hard resume failure.
@@ -147,8 +150,6 @@ export async function runOffload(
       // The restore obligation starts once a live lease is confirmed.
       started = true;
     } else {
-      await hooks.validate(tools.slice(startIndex));
-      signal?.throwIfAborted();
       progress('Preparing VRAM offload');
       started = true;
       state = await transition('startOffload');
@@ -192,13 +193,11 @@ export async function runOffload(
           if (interrupted) break;
           if (result.isError && (args.stop_on_error ?? true)) {
             interrupted = true;
-            // A mid-plan failure should not pay for a full re-offload: keep the
-            // lease alive while the caller fixes the tool and resumes. Only hold
-            // when a later resume call would realistically fit in the lease.
+            // A caller using the unloaded model needs it back to decide what to do next.
             const hasMore = index + 1 < tools.length;
             const leaseLeft = state?.state === 'offloaded' &&
               (state?.remainingMs === undefined || state.remainingMs > resumableLeaseMs);
-            if (hasMore && leaseLeft && !signal?.aborted) {
+            if (args.hold_on_error && hasMore && leaseLeft && !signal?.aborted) {
               holdLease = true;
               resumeIndex = index + 1;
             }
@@ -271,7 +270,7 @@ export async function runOffload(
 
   cancellationReason ??= state?.cancellationReason;
   return JSON.stringify({
-    ...state, id, modelId: modelId || state?.modelId, cancellationReason,
+    ...state, id, modelId: state?.modelId || modelId, cancellationReason,
     state: state && terminal(state) ? state.state : started ? 'unknown' : 'failed',
     model_restored: state?.state === 'complete',
     cancelled: signal?.aborted || cancellationReason === 'requested' || undefined,

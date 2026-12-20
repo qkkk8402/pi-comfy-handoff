@@ -239,10 +239,8 @@ test('stop_on_error controls whether the rest of a batch runs before restoration
     }));
     assert.equal(result.results.length, stop ? 1 : 2);
     assert.equal(result.tools_failed, true);
-    // stop_on_error now holds the lease while tools remain, instead of paying
-    // for a full re-offload after any fix.
-    assert.equal(result.model_restored, !stop);
-    if (stop) assert.equal(result.resumable, true);
+    assert.equal(result.model_restored, true);
+    assert.equal(result.resumable, undefined);
   }
 });
 
@@ -250,15 +248,15 @@ test('a failed mid-plan tool holds the lease and reports the resume point', asyn
   const { client, requests } = createManager((_state, operation) =>
     operation === 'POST /offload/finish' ? 'complete' : 'offloaded');
   const result = JSON.parse(await runOffload(client, 'model', {
-    duration_seconds: 3600, resume: 'lease1',
+    duration_seconds: 3600, hold_on_error: true,
     tools: [{ name: 'first', arguments: {} }, { name: 'next', arguments: {} }],
   }, {
     validate: async () => {},
     execute: async name => ({ isError: name === 'first', output: name }),
   }));
-  assert.equal(result.id, 'lease1');
+  assert.ok(requests.includes('POST /offload'));
   assert.equal(result.resumable, true);
-  assert.equal(result.resume, 'lease1');
+  assert.equal(result.resume, result.id);
   assert.equal(result.next_tool_index, 1);
   assert.equal(result.model_restored, false);
   assert.ok(!requests.some(request => request === 'POST /offload/finish'));
@@ -268,13 +266,14 @@ test('resume skips completed tools and finishes normally', async () => {
   const { client, requests } = createManager((_state, operation) =>
     operation === 'POST /offload/finish' ? 'complete' : 'offloaded');
   const executed: string[] = [];
-  const result = JSON.parse(await runOffload(client, '', {
+  const result = JSON.parse(await runOffload(client, 'stale', {
     duration_seconds: 60, resume: 'lease1', resume_from: 1,
     tools: [{ name: 'first', arguments: {} }, { name: 'next', arguments: {} }],
   }, {
-    validate: async () => {},
+    validate: async tools => assert.deepEqual(tools.map(tool => tool.name), ['next']),
     execute: async name => { executed.push(name); return { isError: false, output: name }; },
   }));
+  assert.equal(result.modelId, 'model');
   assert.deepEqual(executed, ['next']);
   assert.equal(result.model_restored, true);
   assert.deepEqual(requests, [
@@ -290,4 +289,20 @@ test('resume fails cleanly when the lease is gone', async () => {
   }, { validate: async () => {}, execute: async () => assert.fail('must not run') }));
   assert.equal(result.state, 'failed');
   assert.match(result.error, /no longer exists/);
+});
+
+test('invalid resumed tools fail before taking over the lease', async () => {
+  const { client, requests } = createManager(() => 'offloaded');
+  const result = JSON.parse(await runOffload(client, '', {
+    duration_seconds: 120, resume: 'lease1', resume_from: 1,
+    tools: [{ name: 'done', arguments: {} }, { name: 'next', arguments: {} }],
+  }, {
+    validate: async tools => {
+      assert.deepEqual(tools.map(tool => tool.name), ['next']);
+      throw new Error('Invalid arguments for next');
+    },
+    execute: async () => assert.fail('must not run'),
+  }));
+  assert.equal(result.error, 'Invalid arguments for next');
+  assert.deepEqual(requests, []);
 });
