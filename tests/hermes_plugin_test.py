@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tempfile import TemporaryDirectory
-from threading import Event, Thread
+from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 import sys
 import unittest
@@ -43,6 +43,16 @@ class Manager(BaseHTTPRequestHandler):
         if self.path == "/comfy/object_info":
             data = {"Fixture": {"input": {"required": {"prompt": ["STRING", {}]}},
                                 "output": ["IMAGE"], "output_node": True}}
+        elif self.path == "/offload":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            host.offload = {"id": body["id"], "modelId": body["modelId"], "expiresAt": 9999999999999,
+                            "state": "offloaded"}
+            data = host.offload.copy()
+        elif self.path.startswith("/offload?"):
+            data = host.offload.copy()
+        elif self.path == "/offload/finish":
+            host.offload["state"] = "complete"
+            data = host.offload.copy()
         elif self.path == "/generate":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             host.posts.append(body)
@@ -75,6 +85,46 @@ class Manager(BaseHTTPRequestHandler):
     do_POST = do_GET
 
 
+class OffloadPolicyTest(unittest.TestCase):
+    def test_session_and_allowlist_both_required_before_middleware(self):
+        agent = SimpleNamespace(valid_tool_names=["terminal"], session_id="local")
+        calls = []
+
+        def middleware(agent, **kwargs):
+            calls.append("guard")
+            return SimpleNamespace(result=kwargs["execute"](kwargs["function_args"]), blocked=False)
+
+        def handler(name, args, task_id, **kwargs):
+            calls.append((name, task_id, kwargs["session_id"]))
+            return '{"exit_code":1}'
+
+        modules = {
+            "agent.prompt_cache_scope": SimpleNamespace(conversation_id=lambda _: "conversation"),
+            "agent.session_worktrees": SimpleNamespace(_calling_agent=SimpleNamespace(get=lambda: agent)),
+            "agent.tool_executor": SimpleNamespace(_run_agent_tool_execution_middleware=middleware),
+            "tools.arg_validation": SimpleNamespace(check_tool_args=lambda entry, args: (
+                None if "command" in args else "command required", [], "")),
+            "tools.calls": SimpleNamespace(_AGENT_LOOP_TOOLS=set(), _LEGACY_TOOL_ALIASES={},
+                                           handle_function_call=handler),
+            "tools.context": SimpleNamespace(hosted_tool_refusal=lambda name: None, is_interrupted=lambda: False),
+            "tools.registry": SimpleNamespace(registry=SimpleNamespace(get_entry=lambda name: object())),
+        }
+        tool = {"name": "terminal", "arguments": {"command": "true"}}
+        with patch.dict(sys.modules, modules), patch.dict(os.environ, COMFY_VRAM_OFFLOAD_TOOLS=""):
+            check, _ = plugin._nested_tools("task", Event())
+            with self.assertRaises(ValueError):
+                check([tool])
+            os.environ["COMFY_VRAM_OFFLOAD_TOOLS"] = "terminal,other"
+            check, execute = plugin._nested_tools("task", Event())
+            for invalid in [dict(tool, name="other"), dict(tool, arguments={}),
+                            dict(tool, arguments={"command": "true", "background": True})]:
+                with self.assertRaises(ValueError):
+                    check([invalid])
+            self.assertEqual(calls, [])
+            self.assertTrue(execute(tool)["isError"])
+            self.assertEqual(calls, ["guard", ("terminal", "task", "local")])
+
+
 class PluginTest(unittest.TestCase):
     def setUp(self):
         (ROOT / "work").mkdir(exist_ok=True)
@@ -102,7 +152,7 @@ class PluginTest(unittest.TestCase):
         (self.project / "test.json").write_text(json.dumps(self.workflow))
 
     def test_registration_and_commands(self):
-        self.assertEqual(set(self.ctx.tools), {"comfy_generate", "comfy_workflow", "comfy_model"})
+        self.assertEqual(set(self.ctx.tools), {"comfy_generate", "comfy_workflow", "comfy_model", "vram_offload"})
         for name, tool in self.ctx.tools.items():
             self.assertEqual(tool["schema"]["name"], name)
             self.assertEqual(tool["schema"]["parameters"]["type"], "object")
@@ -120,6 +170,45 @@ class PluginTest(unittest.TestCase):
         self.ctx.command("tool comfy_generate")
         self.assertEqual(self.host.unexpected, [])
         self.assertEqual(self.host.posts, [])
+
+    def test_offload_refuses_unavailable_hermes_dispatch(self):
+        context = SimpleNamespace(is_interrupted=lambda: False, is_thread_interrupted=lambda tid: False,
+                                  set_interrupt=lambda *args, **kwargs: None, get_interrupt_reason=lambda: None)
+        with patch.dict(sys.modules, {"tools.context": context}), patch.object(
+                plugin, "_nested_tools", side_effect=ImportError):
+            result = json.loads(self.ctx.tools["vram_offload"]["handler"]({
+                "duration_seconds": 1, "tools": [{"name": "terminal", "arguments": {"command": "true"}}],
+            }))
+        self.assertIn("cannot run nested offload tools", json.dumps(result))
+        self.assertEqual(self.host.unexpected, [])
+        self.assertEqual(self.host.posts, [])
+
+    def test_offload_executes_on_hermes_worker(self):
+        worker = get_ident()
+        validated = []
+        calls = []
+
+        def execute(tool):
+            self.assertEqual(get_ident(), worker)
+            self.assertEqual(self.host.offload["state"], "offloaded")
+            calls.append(tool["arguments"]["value"])
+            return {"isError": False, "output": tool["arguments"]["value"]}
+
+        context = SimpleNamespace(is_interrupted=lambda: False, is_thread_interrupted=lambda tid: False,
+                                  set_interrupt=lambda *args, **kwargs: None, get_interrupt_reason=lambda: None)
+        with patch.dict(sys.modules, {"tools.context": context}), patch.object(
+                plugin, "_nested_tools", return_value=(validated.extend, execute)) as nested:
+            result = json.loads(self.ctx.tools["vram_offload"]["handler"]({
+                "duration_seconds": 5, "tools": [
+                    {"name": "fixture_tool", "arguments": {"value": value}} for value in ("one", "two")
+                ],
+            }, task_id="fixture-task"))
+        nested.assert_called_once()
+        self.assertEqual(nested.call_args.args[0], "fixture-task")
+        self.assertEqual([tool["arguments"]["value"] for tool in validated], ["one", "two"])
+        self.assertEqual(calls, ["one", "two"])
+        self.assertTrue(result["model_restored"])
+        self.assertEqual([tool["output"] for tool in result["results"]], calls)
 
     def test_control_requires_matching_id_and_state(self):
         self.host.state = {"id": "job", "state": "running"}

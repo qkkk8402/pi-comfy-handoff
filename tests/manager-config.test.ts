@@ -122,3 +122,11 @@ test('manager CLI parser reports missing, unknown and invalid options', () => {
   assert.throws(() => parseManagerConfig({ listenPort: 65536 }), /between 1 and 65535/);
   assert.equal(parseManagerArgs(['--help']).help, true);
 });
+
+test('temporary VRAM offload has a configurable positive timeout within the Node timer range', () => {
+  assert.equal(parseManagerConfig({}).offloadMaxSeconds, 3600);
+  assert.equal(parseManagerConfig({ offloadMaxSeconds: 7200 }).offloadMaxSeconds, 7200);
+  for (const offloadMaxSeconds of [0, -1, 1.5, 2147484]) {
+    assert.throws(() => parseManagerConfig({ offloadMaxSeconds }), /offloadMaxSeconds/);
+  }
+});

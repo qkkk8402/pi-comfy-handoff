@@ -10,6 +10,7 @@ import { LlamaRouterClient } from './llama.js';
 import { StrataProcess } from './strata-process.js';
 import { downloadLora, LoraDownloadError } from './lora.js';
 import { discoverLoraDirectory } from './lora-directory.js';
+import { DEFAULT_OFFLOAD_MAX_SECONDS, Offload } from './offload.js';
 import { Runner, type RunState } from './runner.js';
 import { createStrataEngineDeathObserver } from './strata-recovery.js';
 import { errorCode, ManagerLogger, safeEndpoint, type LogSink } from './logger.js';
@@ -244,9 +245,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   let acceptingInference = true;
   let inFlight = 0;
   let loraDownloadActive = false;
-  let transition: 'generation' | 'model' | undefined;
+  let transition: 'generation' | 'model' | 'offload' | undefined;
   let autoConnectAvailable = true;
-  const getTransition = (): 'generation' | 'model' | undefined => transition;
+  const getTransition = (): 'generation' | 'model' | 'offload' | undefined => transition;
   let modelOperationState: ModelOperation | undefined;
   let automaticConnection: { modelId: string; task: Promise<void> } | undefined;
   let strataHandoff: { runId: string; model: string; attempted: boolean; needsReset: boolean } | undefined;
@@ -286,6 +287,55 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const activeOperationDetail = (): string => transition === 'model' && modelOperationState
     ? `model "${modelOperationState.model}" phase=${modelOperationState.phase} elapsed=${Math.floor((Date.now() - modelOperationState.startedAt) / 1000)}s`
     : `${transition ?? 'GPU'} operation is active`;
+  const ensureComfyIdle = async (): Promise<void> => {
+    const queue = await comfy.queue();
+    if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
+  };
+  const offload = new Offload(config.stateDir, config.llamaServerUrl, {
+    async preflight(modelId) {
+      const current = await runner.status();
+      if (current.state === 'running' || current.state === 'recovery_required') throw new HttpError(409, 'Recover the active generation before offloading');
+      await waitForInference(config.timeouts.modelMs);
+      const models = await listRoutedModels();
+      if (!models.some(model => model.name === modelId && model.status === 'loaded')) throw new HttpError(409, 'The requested model must be loaded before offloading');
+      if (models.some(model => model.name !== modelId && model.status !== 'unloaded')) throw new HttpError(409, 'Other LLM models are resident');
+      await ensureComfyIdle();
+      if (!ready) throw new HttpError(503, 'Manager is shutting down');
+    },
+    unload: modelId => llama.unload(modelId),
+    async waitForRelease() {
+      const sample = await vram?.read();
+      if (!sample && !comfy.waitForRelease) throw new Error('VRAM release telemetry is unavailable');
+      await waitForVramRelease(config.generationMinFreeMiB ?? config.minFreeMiB);
+      await ensureComfyIdle();
+    },
+    async readFreeMiB() { return (await vram?.read())?.freeMiB ?? await comfy.freeVramMiB?.(); },
+    async restore(modelId, measuredMinimum) {
+      const models = await listRoutedModels();
+      if (models.some(model => model.name !== modelId && model.status !== 'unloaded')) throw new Error('Other LLM models are resident');
+      if (models.some(model => model.name === modelId && model.status === 'loaded')) return;
+      await ensureComfyIdle();
+      const sample = await vram?.read();
+      if (!sample && !comfy.waitForRelease) throw new Error('VRAM release telemetry is unavailable');
+      await waitForVramRelease(Math.max(config.minFreeMiB ?? 0, measuredMinimum ?? 0));
+      await ensureComfyIdle();
+      await strataProcess?.start(modelId);
+      await llama.load(modelId);
+    },
+    releaseGate(restored) {
+      transition = undefined;
+      if (restored) {
+        acceptingInference = true;
+        autoConnectAvailable = false;
+        modelOperationState = undefined;
+        strataHandoff = undefined;
+      }
+    },
+    reportError(error) {
+      logger.log('error', `VRAM offload failed: ${safeError(error)}`);
+      return safeError(error);
+    },
+  });
   const endInference = (): void => {
     inFlight--;
     if (inFlight === 0) { drainResolver?.(); drainResolver = undefined; }
@@ -301,7 +351,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     catch (error) { sample = { source: 'host', error: error instanceof Error ? error.message : 'VRAM telemetry unavailable' }; }
     const selected = operationId === undefined ? modelOperationState : recentConnections.get(operationId)?.operation;
     const operation = selected ? { ...selected, elapsedMs: selected.state === 'complete' || selected.state === 'failed' ? selected.elapsedMs : Date.now() - selected.startedAt } : undefined;
-    return { ...publicState(state), inferenceRequests: inFlight, vram: sample, managerPhase: transition ?? (acceptingInference ? 'llm_ready' : 'paused'), ...(operation ? { modelOperation: operation } : {}) };
+    return { ...publicState(state), inferenceRequests: inFlight, vram: sample, managerPhase: transition ?? (acceptingInference ? 'llm_ready' : 'paused'), ...(operation ? { modelOperation: operation } : {}), offload: offload.get() };
   };
   const updateGate = async (state?: RunState): Promise<void> => {
     const current = state ?? await runner.status();
@@ -575,6 +625,50 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       if (path === '/health' && req.method === 'GET') { sendJson(res, ready ? 200 : 503, { ready }); return; }
       if (path === '/status' && req.method === 'GET') { sendJson(res, 200, await stateWithMetrics(url.searchParams.get('operationId') ?? undefined)); return; }
 
+      if (path === '/offload' && req.method === 'GET') {
+        const id = url.searchParams.get('id');
+        if (!id) { sendError(res, 400, 'Offload ID is required'); return; }
+        const state = offload.get(id);
+        if (!state) { sendError(res, 404, 'Unknown offload ID'); return; }
+        // A remote agent cannot assume that its wall clock matches the GPU host.
+        sendJson(res, 200, { ...state, remainingMs: Math.max(0, state.expiresAt - Date.now()) }); return;
+      }
+      if (req.method === 'POST' && ['/offload', '/offload/finish', '/offload/cancel'].includes(path)) {
+        let body: unknown;
+        try { body = await readJson(req); }
+        catch (error) {
+          if (error instanceof Error && error.message.includes('10 MiB')) throw error;
+          throw new HttpError(400, 'Request body must be valid JSON');
+        }
+        if (!record(body) || typeof body.id !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(body.id)) {
+          throw new HttpError(400, 'Expected a valid offload ID');
+        }
+        const id = body.id;
+        const previous = offload.get(id);
+        if (path === '/offload') {
+          const { modelId, durationSeconds } = body;
+          const maximum = config.offloadMaxSeconds ?? DEFAULT_OFFLOAD_MAX_SECONDS;
+          if (typeof modelId !== 'string' || !modelId.trim() || typeof durationSeconds !== 'number' ||
+              !Number.isSafeInteger(durationSeconds) || durationSeconds < 1 || durationSeconds > maximum) {
+            throw new HttpError(400, `Expected modelId and durationSeconds between 1 and ${maximum}`);
+          }
+          if (previous) {
+            if (!offload.matches(id, modelId, durationSeconds)) throw new HttpError(409, 'The offload ID is already in use');
+          } else {
+            if (!ready) throw new HttpError(503, 'Manager is unavailable');
+            if (transition || runner.isBusy) throw new HttpError(409, `A GPU operation is already active (${activeOperationDetail()})`);
+            transition = 'offload';
+          }
+          const state = await offload.start(id, modelId, durationSeconds);
+          sendJson(res, 200, state);
+          return;
+        }
+        if (!previous) throw new HttpError(404, 'Unknown offload ID');
+        const state = path === '/offload/finish' ? await offload.finish(id) : await offload.cancel(id);
+        sendJson(res, 200, state);
+        return;
+      }
+
       if (path === '/models/lora/download' && req.method === 'POST') {
         if (!config.loraDownloadsEnabled) { sendError(res, 404, 'LoRA downloads are disabled'); return; }
         if (!loopbackHost(config.listenHost) && !config.token) {
@@ -744,10 +838,10 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
 
       if (path === '/cancel' && req.method === 'POST') {
         const body = await readJson(req);
-        if (getTransition() === 'model') { sendError(res, 409, 'Cannot cancel while a model operation is active'); return; }
+        if (getTransition() === 'model' || getTransition() === 'offload') { sendError(res, 409, 'Cannot cancel while a model operation is active'); return; }
         const current = await runner.status();
         // A model operation can reserve the gate while status() reads the journal.
-        if (getTransition() === 'model') { sendError(res, 409, 'Cannot cancel while a model operation is active'); return; }
+        if (getTransition() === 'model' || getTransition() === 'offload') { sendError(res, 409, 'Cannot cancel while a model operation is active'); return; }
         if (record(body) && typeof body.id === 'string' && current.state !== 'idle' && body.id !== current.id) { sendError(res, 409, 'Unknown job ID'); return; }
         // For cancellation of a persisted run after restart, hold the GPU gate
         // until cleanup is confirmed. Active generation already owns its gate.
@@ -766,6 +860,13 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       }
       if (path === '/recover' && req.method === 'POST') {
         const body = await readJson(req);
+        const activeOffload = offload.get();
+        if (activeOffload && offload.active) {
+          if (record(body) && body.id !== undefined && body.id !== activeOffload.id) throw new HttpError(409, 'Unknown offload ID');
+          if (activeOffload.state !== 'recovery_required') throw new HttpError(409, 'Finish the active VRAM offload first');
+          const state = await offload.finish(activeOffload.id);
+          sendJson(res, state.state === 'recovery_required' ? 503 : 200, state); return;
+        }
         const current = await runner.status();
         if (record(body) && typeof body.id === 'string' && current.state !== 'idle' && body.id !== current.id) { sendError(res, 409, 'Unknown job ID'); return; }
         if (transition || runner.isBusy) { sendError(res, 409, `A GPU operation is already active (${activeOperationDetail()})`); return; }
@@ -885,7 +986,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const server = createServer((req, res) => {
     const startedAt = Date.now();
     const requestedPath = (req.url ?? '/').split('?')[0]!;
-    const safePaths = new Set(['/health', '/status', '/generate', '/cancel', '/recover', '/connect', '/workflows', '/models/lora/download', '/llama/v1/chat/completions', '/llama/v1/completions', '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props', '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view', '/comfy/upload/image']);
+    const safePaths = new Set(['/health', '/status', '/offload', '/offload/cancel', '/offload/finish', '/generate', '/cancel', '/recover', '/connect', '/workflows', '/models/lora/download', '/llama/v1/chat/completions', '/llama/v1/completions', '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props', '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view', '/comfy/upload/image']);
     const path = safePaths.has(requestedPath) ? requestedPath : requestedPath.startsWith('/workflows/') ? '/workflows/<file>' : '<unknown>';
     void handler(req, res).finally(() => logger.log('debug', `http ${req.method ?? 'GET'} ${path} status=${res.statusCode} duration=${Date.now() - startedAt}ms`));
   });
@@ -895,7 +996,8 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       logger.log('info', `manager starting listen=${config.listenHost}:${config.listenPort} llama=${safeEndpoint(config.llamaServerUrl)} comfyui=${safeEndpoint(config.comfyuiUrl)}`);
       try {
         const state = await runner.status();
-        if (config.strata && strataProcess) {
+        await offload.readJournal();
+        if (config.strata && strataProcess && !offload.active) {
           // Recovery must reload the model saved with the interrupted job.
           const resumeModel = state.state === 'running' || state.state === 'recovery_required' ? state.model : undefined;
           await strataProcess.start(resumeModel ?? config.strata.defaultModel);
@@ -917,6 +1019,10 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         const recoveredState = await runner.status();
         acceptingInference = recoveredState.state === 'idle' || ['complete', 'failed', 'cancelled'].includes(recoveredState.state);
         trackStrataHandoff(recoveredState);
+        if (offload.active) {
+          transition = 'offload';
+          await offload.resume();
+        }
         ready = true;
         server.listen(config.listenPort, config.listenHost);
         await once(server, 'listening');
@@ -935,6 +1041,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       ready = false;
       server.closeAllConnections();
       if (server.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      await offload.close();
       await strataProcess?.stop();
     },
   };
@@ -943,7 +1050,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
 async function run(): Promise<void> {
   const options = parseManagerArgs(process.argv.slice(2));
   if (options.help) {
-    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llm-backend BACKEND    llama.cpp or strata (default llama.cpp)\n  --llama-url URL           LLM server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --lora-directory DIR      Save LoRA downloads into DIR (auto-detected by default)\n  --lora-max-bytes BYTES    Maximum LoRA download size (default 1073741824)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nManaged Strata startup and model arguments are configured in the JSON strata section.\nLoRA downloads are enabled by default; set loraDownloadsEnabled to false in JSON config to disable.\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
+    process.stdout.write(`Usage: pi-comfy-manager [--config FILE] [options]\n\nOptions:\n  --host HOST              Listen address (default 127.0.0.1)\n  --port PORT              Listen port (default 8090)\n  --llm-backend BACKEND    llama.cpp or strata (default llama.cpp)\n  --llama-url URL           LLM server URL (default http://127.0.0.1:8080)\n  --comfy-url URL           ComfyUI URL (default http://127.0.0.1:8188)\n  --state-dir DIR           State directory (default ./.pi-comfy-manager)\n  --lora-directory DIR      Save LoRA downloads into DIR (auto-detected by default)\n  --lora-max-bytes BYTES    Maximum LoRA download size (default 1073741824)\n  --gpu SELECTOR            GPU selector for VRAM monitoring\n  --offload-max-seconds SECONDS  Maximum temporary VRAM offload (default 3600)\n  --min-free-mib MIB        Required free VRAM in MiB\n  --generation-min-free-mib MIB  Required free VRAM before Comfy generation\n  --request-ms MS           HTTP request timeout\n  --model-ms MS              Model operation timeout\n  --settle-ms MS             VRAM settle timeout\n  --poll-ms MS               VRAM polling interval\n  --generation-ms MS         Generation timeout (0 means unlimited)\n  --log-level LEVEL          Log level: silent, error, info, debug (default info)\n  -h, --help                 Show this help\n\nManaged Strata startup and model arguments are configured in the JSON strata section.\nLoRA downloads are enabled by default; set loraDownloadsEnabled to false in JSON config to disable.\nCLI values override JSON values; JSON values override defaults.\nTokens and API keys are read from environment variables.\n`); return;
   }
   const config = loadManagerConfig(options.configFile, process.cwd(), options.overrides);
   const vram = await createVramMonitor({ gpu: config.gpu, pollMs: config.timeouts.pollMs, settleMs: config.timeouts.settleMs });

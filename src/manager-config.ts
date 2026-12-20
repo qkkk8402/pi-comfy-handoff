@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
+import { DEFAULT_OFFLOAD_MAX_SECONDS, MAX_OFFLOAD_SECONDS } from './offload.js';
 import type { ManagerConfig } from './types.js';
 
 function positiveInteger(value: unknown, fallback: number, name: string, allowZero = false): number {
@@ -110,6 +111,8 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
     throw new Error('timeouts must be an object');
   }
   const values = (timeouts ?? {}) as Record<string, unknown>;
+  const offloadMaxSeconds = positiveInteger(raw.offloadMaxSeconds, DEFAULT_OFFLOAD_MAX_SECONDS, 'offloadMaxSeconds');
+  if (offloadMaxSeconds > MAX_OFFLOAD_SECONDS) throw new Error(`offloadMaxSeconds must be at most ${MAX_OFFLOAD_SECONDS}`);
   const minFreeMiB = raw.minFreeMiB;
   if (minFreeMiB !== undefined && (typeof minFreeMiB !== 'number' || !Number.isSafeInteger(minFreeMiB) || minFreeMiB < 0)) {
     throw new Error('minFreeMiB must be a nonnegative integer');
@@ -156,6 +159,7 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
     loraDownloadsEnabled,
     loraMaxBytes: positiveInteger(raw.loraMaxBytes, 1024 ** 3, 'loraMaxBytes'),
     gpu: gpu as string | undefined,
+    offloadMaxSeconds,
     minFreeMiB,
     generationMinFreeMiB,
     comfyApiKey: env[typeof raw.comfyApiKeyEnv === 'string' ? raw.comfyApiKeyEnv : 'COMFYUI_API_KEY'],
@@ -202,6 +206,7 @@ const cliOptions: Record<string, { key: string; type: 'string' | 'number' }> = {
   '--lora-directory': { key: 'loraDirectory', type: 'string' },
   '--lora-max-bytes': { key: 'loraMaxBytes', type: 'number' },
   '--gpu': { key: 'gpu', type: 'string' },
+  '--offload-max-seconds': { key: 'offloadMaxSeconds', type: 'number' },
   '--min-free-mib': { key: 'minFreeMiB', type: 'number' },
   '--generation-min-free-mib': { key: 'generationMinFreeMiB', type: 'number' },
   '--request-ms': { key: 'requestMs', type: 'number' },

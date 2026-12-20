@@ -2,10 +2,13 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, rename, unlink, writeFile, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ClientConfig } from './config.js';
+import type { OffloadStatus } from './offload.js';
 import type { Workflow } from './types.js';
 
 export interface OutputRef { nodeId: string; filename: string; subfolder: string; type: string }
+export interface OffloadState extends OffloadStatus { remainingMs?: number }
 export interface RunState {
+  offload?: OffloadState;
   id?: string;
   state: 'idle' | 'running' | 'complete' | 'failed' | 'cancelled' | 'recovery_required';
   phase?: string;
@@ -66,6 +69,32 @@ export class ManagerClient {
       throw new Error('VRAM manager /status returned an invalid state');
     }
     return value as RunState;
+  }
+
+  private async offloadRequest(path: string, id: string, body?: object, signal?: AbortSignal): Promise<OffloadState> {
+    const value = await this.json(path, body ? { method: 'POST', body: JSON.stringify({ id, ...body }) } : { signal });
+    if (value?.id !== id || typeof value.modelId !== 'string' || !Number.isFinite(value.expiresAt) ||
+        (value.remainingMs !== undefined && !Number.isFinite(value.remainingMs)) ||
+        !['preparing', 'offloaded', 'cancelling', 'restoring', 'complete', 'recovery_required'].includes(value.state)) {
+      throw new Error('Invalid or mismatched offload response');
+    }
+    return value;
+  }
+
+  startOffload(id: string, modelId: string, durationSeconds: number) {
+    return this.offloadRequest('/offload', id, { modelId, durationSeconds });
+  }
+
+  offloadStatus(id: string, signal?: AbortSignal) {
+    return this.offloadRequest(`/offload?id=${encodeURIComponent(id)}`, id, undefined, signal);
+  }
+
+  finishOffload(id: string) {
+    return this.offloadRequest('/offload/finish', id, {});
+  }
+
+  cancelOffload(id: string) {
+    return this.offloadRequest('/offload/cancel', id, {});
   }
 
   async generate(request: GenerateRequest, signal?: AbortSignal): Promise<RunState> {

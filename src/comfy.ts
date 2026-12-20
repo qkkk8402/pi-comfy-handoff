@@ -461,6 +461,10 @@ export class ComfyClient implements ComfyAdapter {
     }, this.options.requestMs, true);
   }
 
+  async freeVramMiB(): Promise<number> {
+    return cudaMemoryStats(await this.json("/system_stats")).driverFreeMiB;
+  }
+
   /** Wait for observable GPU headroom after free(); this cannot prove custom nodes released every allocation. */
   async waitForRelease(minFreeMiB?: number): Promise<void> {
     if (minFreeMiB !== undefined && (!Number.isFinite(minFreeMiB) || minFreeMiB < 0)) {

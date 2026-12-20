@@ -1,3 +1,5 @@
+import { Check } from 'typebox/value';
+import { offloadDescription, offloadParameters, runOffload } from './offload-client.js';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { createClientTools, connectAndWait, displayOperationPhase, setStatus, waitForRecovery, waitForRun, type LocalRun } from './client-tools.js';
 import { randomUUID } from 'node:crypto';
@@ -6,7 +8,7 @@ import { ComfyClient } from './comfy.js';
 import { ManagerClient, ManagerConnectionError, ManagerHttpError, type RunState } from './manager-client.js';
 
 const TERMINAL = new Set(['complete', 'failed', 'cancelled']);
-const COMFY_TOOLS = ['comfy_workflow', 'comfy_generate', 'comfy_model'] as const;
+const COMFY_TOOLS = ['comfy_workflow', 'comfy_generate', 'comfy_model', 'vram_offload'] as const;
 interface Runtime { manager: ManagerClient; comfy: ComfyClient }
 interface SetupContext extends AuthContext { cwd: string; model?: { id?: string }; hasUI?: boolean; isIdle(): boolean; ui: { input(prompt: string, value: string): Promise<string | undefined>; notify(message: string, level?: string): void; setStatus?(key: string, value: string | undefined): void } }
 type AuthContext = { modelRegistry?: { getProviderAuth?: (provider: string) => Promise<{ auth?: { apiKey?: string; baseUrl?: string }; env?: Record<string, string> } | undefined> } };
@@ -69,6 +71,33 @@ export default function extension(pi: ExtensionAPI): void {
     pi.registerTool(tool);
   }
 
+  pi.registerTool({
+    name: 'vram_offload', label: 'VRAM offload', description: offloadDescription,
+    parameters: offloadParameters, exposure: 'model-only', executionMode: 'sequential',
+    reachesTools: input => Array.isArray(input.tools) ? input.tools.map(tool => String(tool?.name)) : [],
+    async execute(_id, args, signal, onUpdate, ctx) {
+      requireEnabled(ctx.cwd);
+      const modelId = ctx.model?.id;
+      if (!modelId) throw new Error('Select a model before offloading');
+      const { manager } = await refreshAuth(ctx, ctx.cwd);
+      const output = await runOffload(manager, modelId, args, {
+        async validate(tools) {
+          for (const { name, arguments: input } of tools) {
+            const tool = ctx.tools?.find(candidate => candidate.name === name);
+            if (!tool || typeof ctx.executeTool !== 'function') throw new Error(`Tool unavailable for nested execution: ${name}`);
+            if (!Check(tool.parameters, input)) throw new Error(`Invalid arguments for ${name}`);
+          }
+        },
+        async execute(name, input, signal) {
+          const { result, isError } = await ctx.executeTool(name, input, { signal });
+          const output = result.content.map(item => item.type === 'text' ? item.text : '[image omitted]').join('\n');
+          return { isError, output };
+        },
+      }, signal, message => onUpdate?.({ content: [{ type: 'text', text: message }], details: undefined }));
+      return { content: [{ type: 'text', text: output }], details: JSON.parse(output) };
+    },
+  });
+
   pi.registerCommand('comfy', {
     description: 'ComfyUIツールの有効・無効切替、状態確認、待機・復旧、接続設定',
     async handler(args, ctx) {
@@ -110,11 +139,14 @@ export default function extension(pi: ExtensionAPI): void {
         const lines = ['ComfyUIツール: 有効', formatComfyStatus(state, localAtOpen, manager.baseUrl, ctx.model?.id)];
         if (statusError) lines.push(`接続エラー: ${statusError}`);
         const unresolved = Boolean(localAtOpen) || (state && (busy(state) || state.state === 'recovery_required'));
+        const lease = state?.offload;
         const choices = [
           '状態を表示',
+          ...(lease?.state === 'offloaded' || lease?.state === 'preparing' ? ['オフロードをキャンセル'] : []),
+          ...(lease?.state === 'recovery_required' ? ['オフロードから復旧'] : []),
           ...(unresolved ? ['生成の待機・復旧を続ける'] : []),
           ...(state && busy(state) ? ['生成をキャンセル'] : []),
-          ...(!unresolved ? ['LLMを接続（現在のモデル）'] : []),
+          ...(!unresolved && (!lease || lease.state === 'complete') ? ['LLMを接続（現在のモデル）'] : []),
           '接続設定', 'ComfyUIツールを無効にする', '閉じる',
         ];
         const choice = await ctx.ui.select(lines.join('\n'), choices);
@@ -140,6 +172,16 @@ export default function extension(pi: ExtensionAPI): void {
           const operationId = randomUUID();
           operationStatusOwner.set(ctx.cwd, operationId);
           await connectAndWait(manager, ctx.model?.id, operationId, ctx, () => operationStatusOwner.get(ctx.cwd) === operationId);
+          return;
+        }
+        if (choice === 'オフロードをキャンセル' && lease) {
+          await manager.cancelOffload(lease.id);
+          ctx.ui.notify('オフロードのキャンセルを依頼しました。', 'info');
+          return;
+        }
+        if (choice === 'オフロードから復旧' && lease) {
+          await manager.recover(lease.id);
+          ctx.ui.notify('モデルの復旧を依頼しました。', 'info');
           return;
         }
         if (choice === '生成をキャンセル') {
@@ -345,6 +387,13 @@ function formatComfyStatus(state: RunState | undefined, local: LocalRun | undefi
     : vram && typeof vram === 'object' && ('usedMiB' in vram || 'freeMiB' in vram)
       ? `使用 ${String((vram as Record<string, unknown>).usedMiB ?? '不明')} / 空き ${String((vram as Record<string, unknown>).freeMiB ?? '不明')} / 合計 ${String((vram as Record<string, unknown>).totalMiB ?? '不明')} MiB`
       : vram === undefined ? '不明' : typeof vram === 'object' ? JSON.stringify(vram) : String(vram);
+  const lease = state.offload;
+  if (lease && lease.state !== 'complete') {
+    const remaining = Math.max(0, Math.ceil((lease.expiresAt - Date.now()) / 1000));
+    return [`VRAM オフロード: ${lease.state} (${lease.id})`, `モデル: ${lease.modelId}`, `VRAM: ${vramText}`,
+      ...(lease.state === 'offloaded' ? [`残り ${remaining}秒 / 期限 ${new Date(lease.expiresAt).toLocaleString()}`] : []),
+      ...(lease.error ? [lease.error] : [])].join('\n');
+  }
   const stateLabel: Record<string, string> = { idle: '待機中', running: '実行中', complete: '完了', failed: '失敗', cancelled: 'キャンセル済み', recovery_required: '復旧が必要' };
   const phaseLabel: Record<string, string> = { idle: '待機中', queued: '待ち行列', generating: '生成中', starting: '起動中', loading_model: 'モデル読込中', unloading_model: 'モデル解放中', unloading_llm: 'LLM解放中', freeing_comfy: 'ComfyUIメモリ解放中', restoring_llm: 'LLM復元中', recovering: '復旧中', recovery_required: '復旧が必要', complete: '完了', failed: '失敗', cancelled: 'キャンセル済み', waiting_on_host: 'ホスト側の完了待ち', preparing: '準備中', waiting_for_inference: '推論完了待ち', checking_model_catalog: 'モデル一覧確認中', llama_unload: 'LLMモデル解放中', freeing_comfyui: 'ComfyUIメモリ解放中', waiting_for_vram: 'VRAM解放待ち', llama_load: 'LLMモデル読込中', loaded: 'モデル読込済み', retry_limit: '復旧再試行上限', retrying_llm_restore: 'LLM復元を再試行中' };
   const action = state.state === 'recovery_required' ? 'ComfyUIを再起動した場合は、起動後に「生成の待機・復旧を続ける」を選んでください。'

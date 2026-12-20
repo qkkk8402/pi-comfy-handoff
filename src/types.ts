@@ -29,6 +29,7 @@ export interface HostConfig {
 export interface ManagerConfig extends HostConfig {
   llmBackend?: 'llama.cpp' | 'strata';
   strata?: ManagedStrataConfig;
+  offloadMaxSeconds?: number;
   listenHost: string;
   listenPort: number;
   gpu?: string;

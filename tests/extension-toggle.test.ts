@@ -1,10 +1,11 @@
+import { startInProcess } from './in-process-manager.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import extension from '../src/extension.js';
 
-const comfyTools = ['comfy_workflow', 'comfy_generate', 'comfy_model'];
+const comfyTools = ['comfy_workflow', 'comfy_generate', 'comfy_model', 'vram_offload'];
 
 function harness(initial: string[] = [...comfyTools, 'read', 'bash']) {
   const tools = new Map<string, any>();
@@ -58,6 +59,7 @@ test('disabled tools are removed on startup and next turn, other tools stay acti
       ['comfy_workflow', { action: 'list' }],
       ['comfy_workflow', { action: 'validate', path: 'x' }],
       ['comfy_workflow', { action: 'presets' }],
+      ['vram_offload', { duration_seconds: 10 }],
       ['comfy_generate', { path: 'x' }],
       ['comfy_model', { action: 'list' }],
       ['comfy_model', { action: 'download', url: 'https://civitai.com/api/download/models/12345' }],
@@ -183,4 +185,55 @@ test('workflow actions validate required fields and persist local edits without 
   await run('patch', { path, patches: [{ op: 'setInput', nodeId: '1', input: 'prompt', value: 'after' }] });
   assert.equal((await run('inspect', { path })).details.nodeCount, 1);
   assert.equal(JSON.parse(await readFile(join(cwd, path), 'utf8'))['1'].inputs.prompt, 'after');
+});
+
+test('Pi validates nested calls and hands off to the manager without sending command arguments', async t => {
+  const { createManager } = await import('../src/manager.js');
+  const { parseManagerConfig } = await import('../src/manager-config.js');
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'offload-pi-'));
+  let loaded = true;
+  const events: string[] = [];
+  const sample = () => ({ source: 'nvidia' as const, device: '0', totalMiB: 100, usedMiB: loaded ? 80 : 0, freeMiB: loaded ? 20 : 100 });
+  const manager = createManager(parseManagerConfig({ stateDir: cwd, logLevel: 'silent' }, cwd, {}), {
+    fetchImpl: async () => Response.json({ models_autoload: false }),
+    comfy: { queue: async () => ({ running: [], pending: [] }) } as any,
+    llama: {
+      listModels: async () => [{ name: 'model', status: loaded ? 'loaded' : 'unloaded' }],
+      unload: async () => { events.push('unload'); loaded = false; },
+      load: async () => { events.push('load'); loaded = true; },
+    } as any,
+    vram: { read: async () => sample(), waitForRelease: async () => sample() },
+  });
+  t.after(async () => { await manager.close(); await rm(cwd, { recursive: true, force: true }); });
+  const request = await startInProcess(manager);
+  const requests: string[] = [];
+  t.mock.method(globalThis, 'fetch', (url: string, init: RequestInit = {}) => {
+    requests.push(String(init.body ?? ''));
+    return request(url, init);
+  });
+  const tool = harness().tools.get('vram_offload');
+  const ctx = {
+    ...context(cwd),
+    tools: [{ name: 'bash', parameters: { type: 'object', required: ['command'], properties: { command: { type: 'string' } } } }],
+    async executeTool(name: string, input: { command: string }) {
+      assert.equal(loaded, false);
+      assert.equal(input.command, 'private_command');
+      const blocked = await fetch('http://manager/llama/v1/chat/completions', { method: 'POST' });
+      assert.equal(blocked.status, 503);
+      events.push(name);
+      return { isError: false, result: { content: [{ type: 'text', text: 'done' }] } };
+    },
+  };
+  const invoke = (input: object) => tool.execute('id', { duration_seconds: 5, tools: [{ name: 'bash', arguments: input }] }, undefined, undefined, ctx);
+  assert.match((await invoke({})).details.error, /Invalid arguments/);
+  assert.equal(requests.length, 0);
+  const result = await invoke({ command: 'private_command' });
+  assert.deepEqual(events, ['unload', 'bash', 'load']);
+  assert.equal(result.details.results[0].output, 'done');
+  assert.equal(result.details.model_restored, true);
+  assert.ok(requests.every(body => !body.includes('private_command')));
+  const timer = await tool.execute('id', { duration_seconds: 1 }, undefined, undefined, ctx);
+  assert.equal(timer.details.cancellationReason, 'expired');
+  assert.equal(timer.details.model_restored, true);
+  assert.deepEqual(events, ['unload', 'bash', 'load', 'unload', 'load']);
 });

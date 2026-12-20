@@ -1,6 +1,6 @@
 # Hermes Agent から ComfyUI を使う
 
-ローカルの Hermes CLI 向けプラグインです。GPU ホストは別マシンでも構いません。[GPU ホストの準備](README.md#gpuホストの準備)は Pi 版と同じです。manager の更新や Pi アプリの起動は不要です。
+ローカルの Hermes CLI 向けプラグインです。GPU ホストは別マシンでも構いません。[GPU ホストの準備](README.md#gpuホストの準備)は Pi 版と同じです。Pi アプリの起動は不要です。
 
 ## インストール
 
@@ -54,6 +54,27 @@ timeouts:
 - `comfy_generate` は path、paths（最大 32 件）、preset と inputs のいずれかで生成します。画像・動画はプロジェクトの `outputs/comfy/` に保存し、パスを返します。Pi 用の preview は提供しません。
 - `comfy_model` は LoRA の一覧とダウンロードに対応します。GPU ホストの設定が適用されます。
 
+## LLMの一時解放
+
+[共通の仕様と復旧手順](README.md#llmを一時的に解放する)に従い、管理プロセスとクライアントを両方更新します。ツールを指定しない `vram_offload` は時間指定だけで使えます。ツールも実行する場合は、Hermesを起動する前に許可する名前をカンマ区切りで設定してください。
+
+```bash
+export COMFY_VRAM_OFFLOAD_TOOLS=terminal
+```
+
+```json
+{
+  "duration_seconds": 300,
+  "tools": [
+    { "name": "terminal", "arguments": { "command": "python upscale.py input.png" } }
+  ]
+}
+```
+
+実行先はHermesのツール環境です。指定した名前のうち、そのセッションで有効な対応ツールだけを呼び出せます。未設定の場合はツール実行を許可しません。承認やフックを通すためHermes内部の実行APIに依存します。対応APIを利用できない場合や許可されていないツールを指定した場合は解放前に拒否します。委譲やツール検索経由の呼び出し、`execute_code`、`terminal` のバックグラウンド実行は対象外です。Hermes側の実行期限にはモデルの解放と復帰の時間も含めてください。
+
+`/comfy-status` の `offload.id` を使い、別端末からも下記のNode CLIで `cancel <id>` または `recover <id>` を実行できます。中断したツールは `resume` の対象外です。
+
 ## 中断と復旧
 
 | コマンド | 操作 |
@@ -62,10 +83,10 @@ timeouts:
 | `/comfy status` | manager の現在の状態、実行 ID、処理段階を確認 |
 | `/comfy connect` | 設定された LLM をロードし、接続結果を確認。初回自動接続の失敗後や手動アンロード後の再接続にも使う |
 | `/comfy resume` | このプロジェクトの待機・ダウンロードを再開 |
-| `/comfy cancel <id>` | 指定した実行のホスト生成を取り消す |
+| `/comfy cancel <id>` | 指定した生成またはオフロードのキャンセルを依頼 |
 | `/comfy recover <id>` | recovery_required の実行で manager の復旧処理を開始 |
 
-Hermes の /stop や実行期限で待機が中断しても、ホストの処理は継続します。まず状態を確認し、同じ生成を再依頼せずに resume してください。復旧が必要なときは recover の後、状態を確認して resume します。通常の /comfy コマンドは実行中のターンが終わるまで保留される場合があります。
+ComfyUI生成中にHermes の /stop や実行期限で待機が中断しても、ホストの処理は継続します。まず状態を確認し、同じ生成を再依頼せずに resume してください。復旧が必要なときは recover の後、状態を確認して resume します。通常の /comfy コマンドは実行中のターンが終わるまで保留される場合があります。
 
 **LLM が利用できないとき**は別端末で同じ環境変数を設定し、次のように操作できます。Node CLI はカレントディレクトリをプロジェクトとして使います。
 

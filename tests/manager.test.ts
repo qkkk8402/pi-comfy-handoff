@@ -1,3 +1,4 @@
+import { startInProcess } from './in-process-manager.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer, type Server } from 'node:http';
@@ -724,3 +725,78 @@ async function mkdirWork(): Promise<void> {
   const { mkdir } = await import('node:fs/promises');
   await mkdir('work/manager-live', { recursive: true });
 }
+
+test('manager reserves VRAM through offload, restart and explicit restoration', async () => {
+  const root = resolve('work');
+  await mkdir(root, { recursive: true });
+  const cwd = await mkdtemp(join(root, 'offload-'));
+  let loaded = true;
+  let unloads = 0;
+  let loads = 0;
+  let occupied = false;
+  const thresholds: Array<number | undefined> = [];
+  const released = deferred();
+  const settling = deferred();
+  const sample = () => ({ source: 'amdgpu' as const, device: 'card0', totalMiB: 24_000, usedMiB: loaded ? 8000 : 0, freeMiB: loaded ? 16000 : 24000 });
+  const config = { ...parseManagerConfig({ stateDir: cwd, logLevel: 'silent', generationMinFreeMiB: 9000 }), listenPort: 0 };
+  const spawn = () => createManager(config, {
+    comfy: { async queue() { return { running: occupied ? ['external'] : [], pending: [] }; } } as any,
+    llama: {
+      async listModels() { return [{ name: 'model', status: loaded ? 'loaded' : 'unloaded' }]; },
+      async unload() { loaded = false; unloads++; },
+      async load() { loaded = true; loads++; },
+    } as any,
+    vram: {
+      async read() { return sample(); },
+      async waitForRelease(minimum) {
+        thresholds.push(minimum);
+        settling.resolve();
+        await released.promise;
+        return sample();
+      },
+    },
+    fetchImpl: async () => Response.json({ models_autoload: false }),
+  });
+  let manager = spawn();
+  const id = 'test-offload';
+  let requestManager: typeof fetch;
+  const start = async () => { requestManager = await startInProcess(manager); };
+  const post = (path: string, body: unknown) => requestManager(path, { method: 'POST', body: JSON.stringify(body) });
+  const get = async (path: string) => (await requestManager(path)).json();
+  try {
+    await start();
+    const request = { id, modelId: 'model', durationSeconds: 60 };
+    const pending = post('/offload', request);
+    await settling.promise;
+    assert.equal((await get(`/offload?id=${id}`)).state, 'preparing');
+    assert.equal((await post('/llama/v1/chat/completions', {})).status, 503);
+    assert.equal((await post('/connect', {})).status, 409);
+    released.resolve();
+    const offloaded = await (await pending).json();
+    assert.equal(offloaded.state, 'offloaded');
+    assert.ok(offloaded.expiresAt > Date.now());
+    assert.deepEqual(await (await post('/offload', request)).json(), offloaded);
+    assert.equal(unloads, 1);
+
+    await manager.close();
+    manager = spawn();
+    await start();
+    assert.deepEqual((await get('/status')).offload, offloaded);
+    assert.equal(loads, 0);
+    assert.equal((await (await post('/offload/cancel', { id })).json()).state, 'cancelling');
+    assert.equal(loads, 0);
+
+    occupied = true;
+    assert.equal((await (await post('/offload/finish', { id })).json()).state, 'recovery_required');
+    assert.equal((await post('/llama/v1/chat/completions', {})).status, 503);
+    occupied = false;
+    assert.equal((await (await post('/recover', { id })).json()).state, 'complete');
+    assert.equal(loads, 1);
+    assert.deepEqual(thresholds, [9000, 8000]);
+    assert.equal((await post('/llama/v1/chat/completions', {})).status, 200);
+  } finally {
+    released.resolve();
+    await manager.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});

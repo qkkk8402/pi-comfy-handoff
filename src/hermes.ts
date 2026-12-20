@@ -1,3 +1,5 @@
+import { createInterface } from 'node:readline';
+import { offloadDescription, offloadParameters, runOffload } from './offload-client.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, unlink } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -130,6 +132,55 @@ async function withRunLock<T>(stateDir: string, action: () => Promise<T>): Promi
   }
 }
 
+// Each request has one reply. Python owns the Hermes session, including permissions.
+async function runHermesOffload(): Promise<void> {
+  const { manager, ctx } = createRuntime();
+  const modelId = ctx.model?.id;
+  if (!modelId) throw new Error('Set COMFY_MODEL_ID before offloading');
+  const controller = new AbortController();
+  const interrupt = () => controller.abort();
+  const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const lines = input[Symbol.asyncIterator]();
+  async function read() {
+    const line = await lines.next();
+    if (line.done) throw new Error('Hermes tool channel closed');
+    return object(JSON.parse(line.value), 'Hermes message');
+  }
+  async function request(message: JsonRecord) {
+    emit(message);
+    const reply = await read();
+    if (typeof reply.isError !== 'boolean' || typeof reply.output !== 'string') throw new Error('Invalid Hermes tool reply');
+    return { isError: reply.isError, output: reply.output };
+  }
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+  input.on('close', interrupt);
+  try {
+    const args = await read();
+    if (!Check(offloadParameters, args)) throw new Error('Invalid vram_offload arguments');
+    const output = await runOffload(manager, modelId, args, {
+      async validate(tools) {
+        if (!tools.length) return;
+        const reply = await request({ type: 'validate', tools });
+        if (reply.isError) throw new Error(reply.output);
+      },
+      async execute(name, args, signal) {
+        signal.throwIfAborted();
+        const cancel = () => emit({ type: 'cancel' });
+        signal.addEventListener('abort', cancel, { once: true });
+        try { return await request({ type: 'execute', name, arguments: args }); }
+        finally { signal.removeEventListener('abort', cancel); }
+      },
+    }, controller.signal);
+    emit({ type: 'result', output });
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+    input.close();
+    process.stdin.pause();
+  }
+}
+
 async function runTool(name: string): Promise<unknown> {
   const runtime = createRuntime();
   const tool = runtime.tools.find(candidate => candidate.name === name);
@@ -213,6 +264,7 @@ async function commandResume(id?: string): Promise<unknown> {
 async function commandCancel(id: string): Promise<RunState> {
   const { manager } = createRuntime();
   const current = await manager.status();
+  if (current.offload?.id === id && current.offload.state !== 'complete') return { ...current, offload: await manager.cancelOffload(id) };
   checkId(current, id);
   if (current.state !== 'running') throw new Error(`Run ${id} is ${current.state}; cancel requires a running job`);
   const result = await manager.cancel(id);
@@ -223,6 +275,7 @@ async function commandCancel(id: string): Promise<RunState> {
 async function commandRecover(id: string): Promise<RunState> {
   const { manager } = createRuntime();
   const current = await manager.status();
+  if (current.offload?.id === id && current.offload.state === 'recovery_required') return manager.recover(id);
   checkId(current, id);
   if (current.state !== 'recovery_required') throw new Error(`Run ${id} is ${current.state}; recover is only valid for recovery_required`);
   const result = await manager.recover(id);
@@ -236,10 +289,12 @@ async function main(argv: string[]): Promise<void> {
     const schemas = createRuntime().tools.map(({ name, description, parameters, promptGuidelines }) => ({
       name, description: [description, ...(promptGuidelines ?? [])].join(' '), parameters,
     }));
+    schemas.push({ name: 'vram_offload', description: offloadDescription, parameters: offloadParameters });
     emit(schemas);
     return;
   }
   if (command === 'tool' && typeof arg === 'string' && argv.length === 2) {
+    if (arg === 'vram_offload') return runHermesOffload();
     const result = await runTool(arg);
     emit({ result });
     return;
