@@ -109,6 +109,19 @@ export class ManagerClient {
     return await this.json('/recover', { method: 'POST', body: JSON.stringify(id ? { id } : {}) }) as RunState;
   }
 
+  async listModels(): Promise<Array<{ name: string; status: string }>> {
+    const value = await this.json('/llama/models');
+    const data = Array.isArray(value?.data) ? value.data : [];
+    return (data as Array<Record<string, unknown>>).flatMap(item => {
+      if (typeof item?.name !== 'string') return [];
+      // llama-server reports status either as a string or as { value: 'loaded' }.
+      const status = typeof item.status === 'string' ? item.status
+        : typeof (item.status as Record<string, unknown> | undefined)?.value === 'string'
+          ? String((item.status as Record<string, unknown>).value) : 'unknown';
+      return [{ name: item.name, status }];
+    });
+  }
+
   async connect(modelId?: string, operationId?: string): Promise<ConnectResponse> {
     const body: Record<string, string> = {};
     if (modelId) body.modelId = modelId;

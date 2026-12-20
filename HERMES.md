@@ -24,6 +24,8 @@ export COMFY_MODEL_ID=MODEL_ID
 
 認証を有効にしている場合は、同じ環境に `COMFY_MANAGER_TOKEN` を設定し、Hermes の custom endpoint の API キーにも同じ値を設定します。トークンをプロンプトやワークフローに書き込まないでください。クライアントは Pi の接続設定ファイルを読みません。
 
+モデルを切り替えて `COMFY_MODEL_ID` が古くなった場合、Hermes クライアントはツール実行時に manager へ問い、ロード済みのモデルが 1 つならそれを優先します。`COMFY_MODEL_ID` は未ロード時（connect の対象）や複数のモデルがロードされている場合の指定として使われます。
+
 ## Hermes の設定
 
 [Hermes の設定](https://hermesagent.com/docs/user-guide/configuration)に従い、使用するプロファイルの config.yaml に統合します。以下の MODEL_ID は上記の COMFY_MODEL_ID と一致させます。推論先は manager の /llama/v1 です。同じ GPU を使用する補助推論も manager を経由させてください。生成中の補助推論は拒否される場合があります。

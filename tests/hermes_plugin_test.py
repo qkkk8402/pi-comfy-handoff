@@ -65,6 +65,9 @@ class Manager(BaseHTTPRequestHandler):
                 host.closing.set()
         elif self.path.startswith("/comfy/view?"):
             data = b"generated image"
+        elif self.path == "/llama/models":
+            # Model resolution probe: no resident models, so the client keeps COMFY_MODEL_ID.
+            data = {"object": "list", "data": []}
         elif self.path == "/connect":
             op = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             host.state["modelOperation"] = {"id": op["operationId"], "operation": "connect",

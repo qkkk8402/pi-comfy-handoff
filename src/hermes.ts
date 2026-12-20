@@ -31,7 +31,22 @@ function positiveInteger(value: string | undefined, fallback: number, name: stri
   return parsed;
 }
 
-function createRuntime() {
+// COMFY_MODEL_ID goes stale whenever the served model is switched outside this process.
+// The manager is the authority on what is resident: if the configured id is not loaded and
+// exactly one model is, target that one instead. Otherwise keep the configured id so the
+// manager's own conflicts and auto-connect targets stay precise.
+export async function preferLoadedModel(manager: ManagerClient, ctx: ClientToolContext): Promise<void> {
+  let models: Array<{ name: string; status: string }>;
+  try { models = await manager.listModels(); } catch { return; /* Unreachable: tools report the connection error. */ }
+  const configured = ctx.model?.id;
+  if (models.some(model => model.name === configured && model.status === 'loaded')) return;
+  const loaded = models.filter(model => model.status === 'loaded').map(model => model.name);
+  if (loaded.length !== 1) return;
+  ctx.model = { id: loaded[0] };
+  emit({ progress: { message: `Using the loaded model '${loaded[0]}' instead of COMFY_MODEL_ID '${configured || 'unset'}'` } });
+}
+
+async function createRuntime(probeModel: boolean) {
   const cwd = process.cwd();
   const pollMs = positiveInteger(process.env.COMFY_POLL_MS, 1000, 'COMFY_POLL_MS');
   // parseConfig receives only environment-derived values. Hermes must not inspect
@@ -68,6 +83,7 @@ function createRuntime() {
     clientName: 'Hermes',
     resumeHint: 'Use /comfy resume or the Node CLI resume command to continue.',
   });
+  if (probeModel) await preferLoadedModel(manager, ctx);
   return { cwd, config, manager, comfy, ctx, tools };
 }
 
@@ -134,7 +150,7 @@ async function withRunLock<T>(stateDir: string, action: () => Promise<T>): Promi
 
 // Each request has one reply. Python owns the Hermes session, including permissions.
 async function runHermesOffload(): Promise<void> {
-  const { manager, ctx } = createRuntime();
+  const { manager, ctx } = await createRuntime(true);
   const modelId = ctx.model?.id;
   if (!modelId) throw new Error('Set COMFY_MODEL_ID before offloading');
   const controller = new AbortController();
@@ -182,7 +198,7 @@ async function runHermesOffload(): Promise<void> {
 }
 
 async function runTool(name: string): Promise<unknown> {
-  const runtime = createRuntime();
+  const runtime = await createRuntime(true);
   const tool = runtime.tools.find(candidate => candidate.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   const raw = await readStdin();
@@ -210,14 +226,14 @@ async function runTool(name: string): Promise<unknown> {
 }
 
 async function commandStatus(): Promise<RunState> {
-  return createRuntime().manager.status();
+  return (await createRuntime(false)).manager.status();
 }
 
 async function commandConnect(): Promise<RunState> {
-  const runtime = createRuntime();
+  const runtime = await createRuntime(true);
   const operationId = randomUUID();
   let connectFailure: string | undefined;
-  await connectAndWait(runtime.manager, process.env.COMFY_MODEL_ID, operationId, {
+  await connectAndWait(runtime.manager, runtime.ctx.model?.id, operationId, {
     signal: undefined,
     ui: {
       notify(message, level) {
@@ -235,7 +251,7 @@ async function commandConnect(): Promise<RunState> {
 }
 
 async function commandResume(id?: string): Promise<unknown> {
-  const runtime = createRuntime();
+  const runtime = await createRuntime(false);
   return withRunLock(runtime.config.stateDir, async () => {
     const saved = await runtime.manager.readLocalRun<unknown>();
     if (!saved) throw new Error('There is no saved Hermes run to resume');
@@ -262,7 +278,7 @@ async function commandResume(id?: string): Promise<unknown> {
 }
 
 async function commandCancel(id: string): Promise<RunState> {
-  const { manager } = createRuntime();
+  const { manager } = await createRuntime(false);
   const current = await manager.status();
   if (current.offload?.id === id && current.offload.state !== 'complete') return { ...current, offload: await manager.cancelOffload(id) };
   checkId(current, id);
@@ -273,7 +289,7 @@ async function commandCancel(id: string): Promise<RunState> {
 }
 
 async function commandRecover(id: string): Promise<RunState> {
-  const { manager } = createRuntime();
+  const { manager } = await createRuntime(false);
   const current = await manager.status();
   if (current.offload?.id === id && current.offload.state === 'recovery_required') return manager.recover(id);
   checkId(current, id);
@@ -286,7 +302,7 @@ async function commandRecover(id: string): Promise<RunState> {
 async function main(argv: string[]): Promise<void> {
   const [command, arg] = argv;
   if (command === 'schemas' && argv.length === 1) {
-    const schemas = createRuntime().tools.map(({ name, description, parameters, promptGuidelines }) => ({
+    const schemas = (await createRuntime(false)).tools.map(({ name, description, parameters, promptGuidelines }) => ({
       name, description: [description, ...(promptGuidelines ?? [])].join(' '), parameters,
     }));
     schemas.push({ name: 'vram_offload', description: offloadDescription, parameters: offloadParameters });
