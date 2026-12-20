@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseConfig } from '../src/config.js';
-import { ManagerClient, type OffloadState } from '../src/manager-client.js';
+import { ManagerClient, ManagerHttpError, type OffloadState } from '../src/manager-client.js';
 import { runOffload } from '../src/offload-client.js';
 
 function createManager(handler: (state: OffloadState, operation: string) => OffloadState['state']) {
@@ -239,6 +239,55 @@ test('stop_on_error controls whether the rest of a batch runs before restoration
     }));
     assert.equal(result.results.length, stop ? 1 : 2);
     assert.equal(result.tools_failed, true);
-    assert.equal(result.model_restored, true);
+    // stop_on_error now holds the lease while tools remain, instead of paying
+    // for a full re-offload after any fix.
+    assert.equal(result.model_restored, !stop);
+    if (stop) assert.equal(result.resumable, true);
   }
+});
+
+test('a failed mid-plan tool holds the lease and reports the resume point', async () => {
+  const { client, requests } = createManager((_state, operation) =>
+    operation === 'POST /offload/finish' ? 'complete' : 'offloaded');
+  const result = JSON.parse(await runOffload(client, 'model', {
+    duration_seconds: 3600, resume: 'lease1',
+    tools: [{ name: 'first', arguments: {} }, { name: 'next', arguments: {} }],
+  }, {
+    validate: async () => {},
+    execute: async name => ({ isError: name === 'first', output: name }),
+  }));
+  assert.equal(result.id, 'lease1');
+  assert.equal(result.resumable, true);
+  assert.equal(result.resume, 'lease1');
+  assert.equal(result.next_tool_index, 1);
+  assert.equal(result.model_restored, false);
+  assert.ok(!requests.some(request => request === 'POST /offload/finish'));
+});
+
+test('resume skips completed tools and finishes normally', async () => {
+  const { client, requests } = createManager((_state, operation) =>
+    operation === 'POST /offload/finish' ? 'complete' : 'offloaded');
+  const executed: string[] = [];
+  const result = JSON.parse(await runOffload(client, '', {
+    duration_seconds: 60, resume: 'lease1', resume_from: 1,
+    tools: [{ name: 'first', arguments: {} }, { name: 'next', arguments: {} }],
+  }, {
+    validate: async () => {},
+    execute: async name => { executed.push(name); return { isError: false, output: name }; },
+  }));
+  assert.deepEqual(executed, ['next']);
+  assert.equal(result.model_restored, true);
+  assert.deepEqual(requests, [
+    'GET /offload', 'GET /offload', 'POST /offload/finish',
+  ]);
+});
+
+test('resume fails cleanly when the lease is gone', async () => {
+  const { client } = createManager(() => { throw new ManagerHttpError(404, 'gone'); });
+  const result = JSON.parse(await runOffload(client, '', {
+    duration_seconds: 60, resume: 'lease1', resume_from: 1,
+    tools: [{ name: 'next', arguments: {} }],
+  }, { validate: async () => {}, execute: async () => assert.fail('must not run') }));
+  assert.equal(result.state, 'failed');
+  assert.match(result.error, /no longer exists/);
 });

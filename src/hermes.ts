@@ -151,8 +151,7 @@ async function withRunLock<T>(stateDir: string, action: () => Promise<T>): Promi
 // Each request has one reply. Python owns the Hermes session, including permissions.
 async function runHermesOffload(): Promise<void> {
   const { manager, ctx } = await createRuntime(true);
-  const modelId = ctx.model?.id;
-  if (!modelId) throw new Error('Set COMFY_MODEL_ID before offloading');
+  const modelId = ctx.model?.id ?? '';
   const controller = new AbortController();
   const interrupt = () => controller.abort();
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -174,6 +173,9 @@ async function runHermesOffload(): Promise<void> {
   try {
     const args = await read();
     if (!Check(offloadParameters, args)) throw new Error('Invalid vram_offload arguments');
+    // A resume carries its own lease; no model is loaded while it is held, so
+    // the model ID is only required when starting a new offload.
+    if (!modelId && typeof args.resume !== 'string') throw new Error('Set COMFY_MODEL_ID before offloading');
     const output = await runOffload(manager, modelId, args, {
       async validate(tools) {
         if (!tools.length) return;

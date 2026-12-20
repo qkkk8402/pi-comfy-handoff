@@ -4,7 +4,7 @@ import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import { ManagerHttpError, type ManagerClient, type OffloadState } from './manager-client.js';
 
-export const offloadDescription = 'Temporarily unload the current LLM for foreground GPU work. Plan all tools and arguments in advance. Tools run sequentially on the agent side. Use only tools that can run without this LLM. Avoid background processes. Use comfy_generate separately for ComfyUI. duration_seconds is the time limit after unloading. With no tools, wait the full duration. By default restore on completion and stop on error.';
+export const offloadDescription = 'Temporarily unload the current LLM for foreground GPU work. Plan all tools and arguments in advance. Tools run sequentially on the agent side. Use only tools that can run without this LLM. Avoid background processes. Use comfy_generate separately for ComfyUI. duration_seconds is the time limit after unloading. With no tools, wait the full duration. By default restore on completion and stop on error. If a tool errors while later tools remain, the lease is held instead of restoring: re-send the same tools with resume=<id> and resume_from=<index of the first tool to run> to continue without re-offloading. The lease self-restores at expiry if never resumed.';
 
 export const offloadParameters = Type.Object({
   duration_seconds: Type.Integer({ minimum: 1 }),
@@ -14,6 +14,8 @@ export const offloadParameters = Type.Object({
   }, { additionalProperties: false }), { maxItems: 32 })),
   reload_on_complete: Type.Optional(Type.Boolean()),
   stop_on_error: Type.Optional(Type.Boolean()),
+  resume: Type.Optional(Type.String({ pattern: '^[a-zA-Z0-9_-]{1,64}$' })),
+  resume_from: Type.Optional(Type.Integer({ minimum: 0 })),
 }, { additionalProperties: false });
 
 export type OffloadArgs = Static<typeof offloadParameters>;
@@ -28,6 +30,8 @@ const batchOutputLimit = 16_000;
 const recoveryWaitMs = 5 * 60_000;
 const reconnectWaitMs = 15_000;
 const cancellationGraceMs = 30_000;
+// A held lease is only useful if a resume round trip can still fit inside it.
+const resumableLeaseMs = 60_000;
 
 function errorMessage(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).slice(0, outputLimit);
@@ -45,8 +49,9 @@ export async function runOffload(
   signal?: AbortSignal,
   onProgress?: (message: string) => void,
 ): Promise<string> {
-  const id = randomUUID();
+  const id = args.resume ?? randomUUID();
   const tools = args.tools ?? [];
+  const startIndex = args.resume ? (args.resume_from ?? 0) : 0;
   const results: Array<ToolResult & { name: string; truncated: boolean }> = [];
   let remainingOutput = batchOutputLimit;
   let state: OffloadState | undefined;
@@ -105,6 +110,8 @@ export async function runOffload(
   }
 
   let started = false;
+  let holdLease = false;
+  let resumeIndex = 0;
   let running: Promise<ToolResult> | undefined;
   let runningTool: string | undefined;
   const toolController = new AbortController();
@@ -122,15 +129,35 @@ export async function runOffload(
       }
     }
     signal?.throwIfAborted();
-    await hooks.validate(tools);
-    signal?.throwIfAborted();
-    progress('Preparing VRAM offload');
-    started = true;
-    state = await transition('startOffload');
+    if (args.resume) {
+      // The lease was created by an earlier call; the manager state machine owns
+      // its expiry, so a lost or already-restored lease is a hard resume failure.
+      let lease: OffloadState;
+      try { lease = await manager.offloadStatus(id, signal); }
+      catch (cause) {
+        if (cause instanceof ManagerHttpError && cause.status === 404)
+          throw new Error(`Offload lease '${id}' no longer exists; start a new offload`);
+        throw cause;
+      }
+      if (lease.state !== 'offloaded' && lease.state !== 'preparing') {
+        // Someone already finished or cancelled the lease; no restore is owed.
+        throw new Error(`Cannot resume offload '${id}': state is '${lease.state}'`);
+      }
+      state = lease;
+      // The restore obligation starts once a live lease is confirmed.
+      started = true;
+    } else {
+      await hooks.validate(tools.slice(startIndex));
+      signal?.throwIfAborted();
+      progress('Preparing VRAM offload');
+      started = true;
+      state = await transition('startOffload');
+    }
     if (state.state === 'preparing') await waitForChange('preparing', signal);
     if (state.state === 'offloaded') {
       progress('Model offloaded');
-      for (const tool of tools) {
+      for (let index = startIndex; index < tools.length; index++) {
+        const tool = tools[index]!;
         signal?.throwIfAborted();
         // Confirm the lease before each tool, including after a previous tool returns.
         const requestedAt = performance.now();
@@ -163,7 +190,20 @@ export async function runOffload(
           running = undefined;
           record(tool.name, result);
           if (interrupted) break;
-          if (result.isError && (args.stop_on_error ?? true)) { interrupted = true; break; }
+          if (result.isError && (args.stop_on_error ?? true)) {
+            interrupted = true;
+            // A mid-plan failure should not pay for a full re-offload: keep the
+            // lease alive while the caller fixes the tool and resumes. Only hold
+            // when a later resume call would realistically fit in the lease.
+            const hasMore = index + 1 < tools.length;
+            const leaseLeft = state?.state === 'offloaded' &&
+              (state?.remainingMs === undefined || state.remainingMs > resumableLeaseMs);
+            if (hasMore && leaseLeft && !signal?.aborted) {
+              holdLease = true;
+              resumeIndex = index + 1;
+            }
+            break;
+          }
         } finally {
           clearTimeout(deadline);
           monitor.abort();
@@ -183,7 +223,7 @@ export async function runOffload(
 
   cancellationReason ??= state?.cancellationReason;
   if (running) toolController.abort();
-  if (started && (!state || !terminal(state))) {
+  if (started && !holdLease && (!state || !terminal(state))) {
     progress('Restoring the model');
     try {
       if ((signal?.aborted || running) && state?.state !== 'cancelling' && state?.state !== 'restoring') {
@@ -231,13 +271,17 @@ export async function runOffload(
 
   cancellationReason ??= state?.cancellationReason;
   return JSON.stringify({
-    ...state, id, modelId, cancellationReason,
+    ...state, id, modelId: modelId || state?.modelId, cancellationReason,
     state: state && terminal(state) ? state.state : started ? 'unknown' : 'failed',
     model_restored: state?.state === 'complete',
     cancelled: signal?.aborted || cancellationReason === 'requested' || undefined,
     timed_out: (cancellationReason === 'expired' && interrupted) || undefined,
     tools_failed: results.some(result => result.isError),
     interrupted: interrupted || undefined,
+    resumable: holdLease || undefined,
+    resume: holdLease ? id : undefined,
+    next_tool_index: holdLease ? resumeIndex : undefined,
+    lease_remaining_ms: holdLease ? state?.remainingMs : undefined,
     results,
     error: error ?? state?.error,
   });
