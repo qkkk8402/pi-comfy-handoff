@@ -6,7 +6,10 @@ import type { OffloadStatus } from './offload.js';
 import type { Workflow } from './types.js';
 
 export interface OutputRef { nodeId: string; filename: string; subfolder: string; type: string }
-export interface OffloadState extends OffloadStatus { remainingMs?: number }
+export interface OffloadState extends Omit<OffloadStatus, 'mode'> {
+  mode?: OffloadStatus['mode'];
+  remainingMs?: number;
+}
 export interface RunState {
   offload?: OffloadState;
   id?: string;
@@ -75,6 +78,7 @@ export class ManagerClient {
     const value = await this.json(path, body ? { method: 'POST', body: JSON.stringify({ id, ...body }) } : { signal });
     if (value?.id !== id || typeof value.modelId !== 'string' || !Number.isFinite(value.expiresAt) ||
         (value.remainingMs !== undefined && !Number.isFinite(value.remainingMs)) ||
+        (value.mode !== undefined && value.mode !== 'running' && value.mode !== 'held') ||
         !['preparing', 'offloaded', 'cancelling', 'restoring', 'complete', 'recovery_required'].includes(value.state)) {
       throw new Error('Invalid or mismatched offload response');
     }
@@ -87,6 +91,14 @@ export class ManagerClient {
 
   offloadStatus(id: string, signal?: AbortSignal) {
     return this.offloadRequest(`/offload?id=${encodeURIComponent(id)}`, id, undefined, signal);
+  }
+
+  holdOffload(id: string) {
+    return this.offloadRequest('/offload/hold', id, {});
+  }
+
+  resumeOffload(id: string) {
+    return this.offloadRequest('/offload/resume', id, {});
   }
 
   finishOffload(id: string) {

@@ -633,7 +633,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         // A remote agent cannot assume that its wall clock matches the GPU host.
         sendJson(res, 200, { ...state, remainingMs: Math.max(0, state.expiresAt - Date.now()) }); return;
       }
-      if (req.method === 'POST' && ['/offload', '/offload/finish', '/offload/cancel'].includes(path)) {
+      if (req.method === 'POST' && ['/offload', '/offload/finish', '/offload/cancel', '/offload/hold', '/offload/resume'].includes(path)) {
         let body: unknown;
         try { body = await readJson(req); }
         catch (error) {
@@ -664,6 +664,17 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           return;
         }
         if (!previous) throw new HttpError(404, 'Unknown offload ID');
+        if (path === '/offload/hold' || path === '/offload/resume') {
+          if (path === '/offload/hold' && previous.state === 'offloaded' && previous.mode === 'running' &&
+              previous.expiresAt - Date.now() <= 60_000) {
+            throw new HttpError(422, 'More than 60 seconds of remaining offload time is required to hold the lease');
+          }
+          const change = offload.changeMode(id, path === '/offload/hold' ? 'held' : 'running');
+          if (!change) throw new HttpError(409, 'The offload lease cannot change mode');
+          const state = await change;
+          sendJson(res, 200, { ...state, remainingMs: Math.max(0, state.expiresAt - Date.now()) });
+          return;
+        }
         const state = path === '/offload/finish' ? await offload.finish(id) : await offload.cancel(id);
         sendJson(res, 200, state);
         return;
@@ -986,7 +997,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const server = createServer((req, res) => {
     const startedAt = Date.now();
     const requestedPath = (req.url ?? '/').split('?')[0]!;
-    const safePaths = new Set(['/health', '/status', '/offload', '/offload/cancel', '/offload/finish', '/generate', '/cancel', '/recover', '/connect', '/workflows', '/models/lora/download', '/llama/v1/chat/completions', '/llama/v1/completions', '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props', '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view', '/comfy/upload/image']);
+    const safePaths = new Set(['/health', '/status', '/offload', '/offload/cancel', '/offload/finish', '/offload/hold', '/offload/resume', '/generate', '/cancel', '/recover', '/connect', '/workflows', '/models/lora/download', '/llama/v1/chat/completions', '/llama/v1/completions', '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props', '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view', '/comfy/upload/image']);
     const path = safePaths.has(requestedPath) ? requestedPath : requestedPath.startsWith('/workflows/') ? '/workflows/<file>' : '<unknown>';
     void handler(req, res).finally(() => logger.log('debug', `http ${req.method ?? 'GET'} ${path} status=${res.statusCode} duration=${Date.now() - startedAt}ms`));
   });

@@ -768,25 +768,42 @@ test('manager reserves VRAM through offload, restart and explicit restoration', 
   const get = async (path: string) => (await requestManager(path)).json();
   try {
     await start();
-    const request = { id, modelId: 'model', durationSeconds: 60 };
+    const request = { id, modelId: 'model', durationSeconds: 120 };
     const pending = post('/offload', request);
     await settling.promise;
     assert.equal((await get(`/offload?id=${id}`)).state, 'preparing');
+    assert.equal((await post('/offload/hold', { id })).status, 409);
     assert.equal((await post('/llama/v1/chat/completions', {})).status, 503);
     assert.equal((await post('/connect', {})).status, 409);
     released.resolve();
     const offloaded = await (await pending).json();
     assert.equal(offloaded.state, 'offloaded');
+    assert.equal(offloaded.mode, 'running');
     assert.ok(offloaded.expiresAt > Date.now());
     assert.deepEqual(await (await post('/offload', request)).json(), offloaded);
     assert.equal(unloads, 1);
+    assert.equal((await post('/offload/hold', { id: 'unknown' })).status, 404);
+    const held = { ...offloaded, mode: 'held' };
+    const assertModeResponse = async (response: Response, expected: typeof offloaded) => {
+      assert.equal(response.status, 200);
+      const { remainingMs, ...status } = await response.json();
+      assert.deepEqual(status, expected);
+      assert.ok(remainingMs > 0 && remainingMs <= 120_000);
+    };
+    await assertModeResponse(await post('/offload/hold', { id }), held);
+    assert.equal((await post('/offload/hold', { id })).status, 409);
 
     await manager.close();
     manager = spawn();
     await start();
-    assert.deepEqual((await get('/status')).offload, offloaded);
+    assert.deepEqual((await get('/status')).offload, held);
+    const resumes = await Promise.all([post('/offload/resume', { id }), post('/offload/resume', { id })]);
+    assert.deepEqual(resumes.map(response => response.status).sort(), [200, 409]);
+    await assertModeResponse(resumes.find(response => response.ok)!, offloaded);
+    await assertModeResponse(await post('/offload/hold', { id }), held);
     assert.equal(loads, 0);
     assert.equal((await (await post('/offload/cancel', { id })).json()).state, 'cancelling');
+    assert.equal((await post('/offload/resume', { id })).status, 409);
     assert.equal(loads, 0);
 
     occupied = true;
@@ -797,6 +814,12 @@ test('manager reserves VRAM through offload, restart and explicit restoration', 
     assert.equal(loads, 1);
     assert.deepEqual(thresholds, [9000, 8000]);
     assert.equal((await post('/llama/v1/chat/completions', {})).status, 200);
+
+    const shortId = 'short-offload';
+    assert.equal((await post('/offload', { ...request, id: shortId, durationSeconds: 60 })).status, 200);
+    assert.equal((await post('/offload/hold', { id: shortId })).status, 422);
+    assert.equal((await get(`/offload?id=${shortId}`)).mode, 'running');
+    assert.equal((await (await post('/offload/finish', { id: shortId })).json()).state, 'complete');
   } finally {
     released.resolve();
     await manager.close();

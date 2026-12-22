@@ -10,6 +10,7 @@ export interface OffloadStatus {
   id: string;
   modelId: string;
   state: typeof STATES[number];
+  mode: 'running' | 'held';
   expiresAt: number;
   error?: string;
   cancellationReason?: 'expired' | 'requested';
@@ -37,6 +38,7 @@ export class Offload {
   private readonly recent = new Map<string, OffloadRecord>();
   private timer?: NodeJS.Timeout;
   private task?: Promise<OffloadStatus>;
+  private modeChange?: Promise<OffloadStatus>;
   private cancellationRequested = false;
   private closing = false;
 
@@ -70,6 +72,7 @@ export class Offload {
     if (journal?.version !== 1 || !value ||
       typeof value.id !== 'string' || !value.id || typeof value.modelId !== 'string' || !value.modelId ||
       !STATES.includes(value.state) || !Number.isSafeInteger(value.expiresAt) ||
+      (value.mode !== undefined && value.mode !== 'running' && value.mode !== 'held') ||
       !Number.isSafeInteger(value.durationSeconds) || value.durationSeconds < 1 ||
       value.durationSeconds > MAX_OFFLOAD_SECONDS ||
       (value.state === 'cancelling' && !Number.isSafeInteger(value.restoreAt)) ||
@@ -80,7 +83,7 @@ export class Offload {
       if (value.state === 'complete') return;
       throw new Error('VRAM offload journal has a mismatched LLM endpoint');
     }
-    this.current = value;
+    this.current = { ...value, mode: value.mode ?? 'running' };
   }
 
   start(id: string, modelId: string, durationSeconds: number): Promise<OffloadStatus> {
@@ -93,11 +96,24 @@ export class Offload {
       if (this.recent.size > 64) this.recent.delete(this.recent.keys().next().value!);
     }
     this.cancellationRequested = false;
-    this.current = { id, modelId, durationSeconds, state: 'preparing', expiresAt: Date.now() + durationSeconds * 1000 };
+    this.current = { id, modelId, durationSeconds, state: 'preparing', mode: 'running', expiresAt: Date.now() + durationSeconds * 1000 };
     return this.track(this.prepare(previous));
   }
 
-  cancel(id: string): Promise<OffloadStatus> {
+  changeMode(id: string, mode: OffloadStatus['mode']): Promise<OffloadStatus> | undefined {
+    const operation = this.current;
+    if (operation?.id !== id || operation.state !== 'offloaded' || operation.mode === mode ||
+        operation.expiresAt <= Date.now() || this.task || this.modeChange || this.closing) return;
+    const change = this.persist({ ...operation, mode }).then(() => {
+      operation.mode = mode;
+      return this.get()!;
+    });
+    this.modeChange = change.finally(() => { this.modeChange = undefined; });
+    return this.modeChange;
+  }
+
+  async cancel(id: string): Promise<OffloadStatus> {
+    if (this.modeChange) await this.modeChange.catch(() => undefined);
     if (this.current?.id !== id) return Promise.resolve(this.get(id)!);
     if (this.current.state === 'preparing') {
       this.cancellationRequested = true;
@@ -108,6 +124,7 @@ export class Offload {
   }
 
   async finish(id: string): Promise<OffloadStatus> {
+    if (this.modeChange) await this.modeChange.catch(() => undefined);
     if (this.current?.id !== id) return this.get(id)!;
     if (this.task) {
       if (this.current.state === 'preparing') this.cancellationRequested = true;
@@ -123,7 +140,7 @@ export class Offload {
     if (!operation || operation.state === 'complete') return;
     if (operation.state === 'offloaded') {
       if (operation.expiresAt > Date.now()) {
-        this.schedule(operation.expiresAt, () => this.track(this.beginCancellation(operation.expiresAt, 'expired')));
+        this.schedule(operation.expiresAt, () => this.expire(operation));
         return;
       }
       if (operation.expiresAt + CANCELLATION_GRACE_MS > Date.now()) {
@@ -142,6 +159,7 @@ export class Offload {
   async close(): Promise<void> {
     this.closing = true;
     clearTimeout(this.timer);
+    await this.modeChange?.catch(() => undefined);
     await this.task?.catch(() => undefined);
   }
 
@@ -176,7 +194,7 @@ export class Offload {
       await this.persist({ ...operation, state: 'offloaded' });
       if (this.cancellationRequested) return await this.beginCancellation(Date.now(), 'requested');
       operation.state = 'offloaded';
-      this.schedule(operation.expiresAt, () => this.track(this.beginCancellation(operation.expiresAt, 'expired')));
+      this.schedule(operation.expiresAt, () => this.expire(operation));
       return this.get()!;
     } catch (error) {
       if (journaled) {
@@ -190,11 +208,18 @@ export class Offload {
     }
   }
 
-  private schedule(deadline: number, callback: () => Promise<OffloadStatus>): void {
+  private schedule(deadline: number, callback: () => Promise<unknown>): void {
     clearTimeout(this.timer);
     if (this.closing) return;
     this.timer = setTimeout(() => { void callback(); }, Math.max(0, deadline - Date.now()));
     this.timer.unref();
+  }
+
+  private async expire(operation: OffloadRecord): Promise<void> {
+    if (this.modeChange) await this.modeChange.catch(() => undefined);
+    if (!this.closing && this.current === operation && operation.state === 'offloaded') {
+      await this.track(this.beginCancellation(operation.expiresAt, 'expired'));
+    }
   }
 
   private async beginCancellation(startedAt: number, reason: 'expired' | 'requested'): Promise<OffloadStatus> {
