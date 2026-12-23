@@ -182,17 +182,53 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const strata = config.llmBackend === 'strata';
   const managedConfig = config.managedLlm ?? config.strata;
   const managedLabel = config.managedLlm ? 'managed LLM' : 'managed Strata';
+  const managedModelIds = managedConfig ? Object.keys(managedConfig.models) : [];
   const isStrataModel = (model: string) => config.managedLlm
     ? config.managedLlm.models[model]?.backend === 'strata'
     : strata;
   const logger = new ManagerLogger(config.logLevel ?? 'info', dependencies.logSink);
   const timers = new Set<NodeJS.Timeout>();
-  const redactClientError = (error: unknown): string => {
-    let detail = error instanceof Error ? error.message : String(error);
+  const redactSecrets = (input: string): string => {
+    let detail = input;
     for (const secret of [config.token, config.comfyApiKey, config.llamaApiKey, config.civitaiApiKey]) {
       if (secret) detail = detail.split(secret).join('[redacted]');
     }
-    return detail.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').replace(/[\r\n\t]+/g, ' ').slice(0, 1000);
+    return detail.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
+  };
+  const redactClientError = (error: unknown): string => redactSecrets(error instanceof Error ? error.message : String(error))
+    .replace(/[\r\n\t]+/g, ' ').slice(0, 1000);
+  const safeModelId = (id: unknown): string => {
+    if (id === undefined) return '<default>';
+    if (typeof id !== 'string') return '<invalid>';
+    if (id.length > 4096) return `<oversized: ${id.length} characters>`;
+    const redacted = redactSecrets(id)
+      .replace(/(\b(?:api[_-]?key|token|password|secret)=)[^\s&#]+/gi, '$1[redacted]')
+      .replace(/(https?:\/\/)[^\s/@]+@/gi, '$1[redacted]@')
+      .replace(/(https?:\/\/[^\s?#]+)[?#]\S*/gi, '$1[redacted]');
+    let escaped = '';
+    for (const character of redacted) {
+      const value = /[\u007f-\u009f\u2028\u2029\p{Cf}]/u.test(character)
+        ? `\\u{${character.codePointAt(0)!.toString(16)}}`
+        : JSON.stringify(character).slice(1, -1);
+      if (escaped.length + value.length > 96) return `"${escaped}…"`;
+      escaped += value;
+    }
+    return `"${escaped}"`;
+  };
+  const modelDetails = (name: string): string => {
+    const preset = config.managedLlm?.models[name];
+    const backend = preset?.backend ?? config.llmBackend ?? 'llama.cpp';
+    return `public=${safeModelId(name)} native=${safeModelId(preset?.model ?? name)} backend=${backend}`;
+  };
+  const unknownManagedModel = (operation: 'infer' | 'connect' | 'load' | 'unload', requested: unknown): string => {
+    const available = managedModelIds.slice(0, 6).map(safeModelId).join(', ');
+    const suffix = managedModelIds.length > 6 ? `, +${managedModelIds.length - 6} more` : '';
+    const error = `Unknown ${managedLabel} model`;
+    const matches = typeof requested === 'string' && config.managedLlm
+      ? managedModelIds.filter(name => config.managedLlm!.models[name]!.model === requested) : [];
+    const hint = matches.length ? ` nativeIdMatches=[${matches.slice(0, 3).map(safeModelId).join(', ')}]` : '';
+    logger.log('error', `model ${operation} rejected: ${error} requested=${safeModelId(requested)} available=[${available}${suffix}]${hint}`);
+    return error;
   };
   const safeError = (error: unknown): string => {
     const shaped = error as { name?: unknown; status?: unknown; messages?: unknown; body?: unknown } | null;
@@ -216,6 +252,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   }) as ComfyClient & ComfyAdapter;
   const llamaOptions = {
     backend: config.llmBackend, fetchImpl,
+    onModelMismatch: (name: string, reported: string[]) => {
+      logger.log('error', `model upstream mismatch ${modelDetails(name)} reported=[${reported.slice(0, 6).map(safeModelId).join(', ')}] total=${reported.length}`);
+    },
     requestMs: config.timeouts.requestMs, modelMs: config.timeouts.modelMs, pollMs: config.timeouts.pollMs,
     apiKey: config.llamaApiKey,
     onDiagnostic: (message: string) => logger.log(/retry=1|recoveredAfter=|retryFailed=|failed elapsed=.*(?:code=|cause=)|timeout=.*cause=/.test(message) ? 'info' : 'debug', `llama ${redactClientError(message)}`),
@@ -431,6 +470,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       if (!managedProcess && models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
       if (recoveryRunId) await runner.markStrataRecoveryAttempted(recoveryRunId);
       op.model = target.name;
+      logger.log('debug', `model ${op.operation} resolved requested=${safeModelId(modelId)} ${modelDetails(target.name)}`);
       if (reset || target.status !== 'loaded') {
         const queue = await comfy.queue();
         if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
@@ -455,7 +495,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     } catch (error) {
       op.state = 'failed';
       op.error = redactClientError(error);
-      logger.log('error', `model ${op.operation} id=${op.id} failed: ${safeError(error)}`);
+      logger.log('error', `model ${op.operation} id=${op.id} requested=${safeModelId(modelId)} model=${safeModelId(op.model || undefined)} failed: ${safeError(error)}`);
       throw error;
     } finally {
       op.elapsedMs = Date.now() - op.startedAt;
@@ -491,11 +531,14 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     catch { throw new HttpError(400, 'Inference request must be valid JSON'); }
     if (!record(body)) throw new HttpError(400, 'Inference request must be a JSON object');
     const requested = body.model;
-    if (requested !== undefined && (typeof requested !== 'string' || !requested.trim())) throw new HttpError(400, 'Invalid model');
+    if (requested !== undefined && (typeof requested !== 'string' || !requested.trim())) {
+      logger.log('error', `model infer rejected: invalid model requested=${safeModelId(requested)}`);
+      sendError(res, 400, 'Invalid model'); return;
+    }
     const conflict = () => sendError(res, 409, 'Requested model is not connected. Connect it through /comfy first');
 
     if (requested !== undefined && managedConfig && !Object.hasOwn(managedConfig.models, requested)) {
-      throw new HttpError(400, `Unknown ${managedLabel} model`);
+      sendError(res, 400, unknownManagedModel('infer', requested)); return;
     }
 
     // Join a switch already in progress, including one reserved during the catalog read.
@@ -551,8 +594,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     const handoff = strataHandoff;
     inFlight++;
     try {
-      const current = managedLlm?.currentModel;
-      const native = current === undefined ? undefined : config.managedLlm!.models[current]!.model;
+      const current = managedProcess?.currentModel;
+      if (current !== undefined) logger.log('debug', `model infer resolved requested=${safeModelId(requested)} ${modelDetails(current)}`);
+      const native = current === undefined ? undefined : config.managedLlm?.models[current]?.model;
       const upstreamBody = native && native !== requested ? JSON.stringify({ ...body, model: native }) : rawBody;
       await forward(req, res, config.llamaServerUrl, path, true, upstreamBody,
         handoff && (!requested || requested === handoff.model) ? () => handleStrataEngineDeath(handoff) : undefined);
@@ -560,8 +604,11 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   };
 
   const modelOperation = async (operation: 'load' | 'unload', name: unknown, res: ServerResponse): Promise<void> => {
-    if (typeof name !== 'string' || !name.trim()) { sendError(res, 400, 'model is required'); return; }
-    if (managedConfig && !Object.hasOwn(managedConfig.models, name)) { sendError(res, 400, `Unknown ${managedLabel} model`); return; }
+    if (typeof name !== 'string' || !name.trim()) {
+      logger.log('error', `model ${operation} rejected: model is required requested=${safeModelId(name)}`);
+      sendError(res, 400, 'model is required'); return;
+    }
+    if (managedConfig && !Object.hasOwn(managedConfig.models, name)) { sendError(res, 400, unknownManagedModel(operation, name)); return; }
     if (transition || runner.isBusy) { sendError(res, 409, `Cannot ${operation} llama.cpp model "${name}": ${activeOperationDetail()}`); return; }
     autoConnectAvailable = false;
     transition = 'model'; acceptingInference = false;
@@ -569,7 +616,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     const op: ModelOperation = modelOperationState = { id: randomUUID(), operation, model: name, state: 'accepted', phase: 'preparing', startedAt, elapsedMs: 0 };
     const log = (level: 'info' | 'error', phase: string, detail = '') => {
       op.phase = phase;
-      logger.log(level, `model ${operation} model=${name} state=${op.state} phase=${phase} elapsed=${Math.floor((Date.now() - startedAt) / 1000)}s${detail ? ` ${detail}` : ''}`);
+      logger.log(level, `model ${operation} model=${safeModelId(name)} state=${op.state} phase=${phase} elapsed=${Math.floor((Date.now() - startedAt) / 1000)}s${detail ? ` ${detail}` : ''}`);
     };
     if (operation === 'unload') {
       try {
@@ -598,6 +645,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     catch (error) {
       transition = undefined; acceptingInference = false;
       op.state = 'failed'; op.phase = 'validation'; op.elapsedMs = Date.now() - startedAt; op.error = redactClientError(error);
+      log('error', 'validation', `error=${safeError(error)}`);
       sendError(res, 502, `Cannot load llama.cpp model: ${op.error}`); return;
     }
     if (transition !== 'model' || modelOperationState !== op) { sendError(res, 409, `Cannot load llama.cpp model "${name}": ${activeOperationDetail()}`); return; }
@@ -619,6 +667,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         const models = await listRoutedModels();
         const target = models.find(model => model.name === name);
         if (!target) throw new Error(`llama-server model not found: ${name}`);
+        logger.log('debug', `model ${operation} resolved requested=${safeModelId(name)} ${modelDetails(target.name)}`);
         if (!managedProcess && models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
         if (target.status !== 'loaded') {
           const queue = await comfy.queue();
@@ -929,7 +978,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         }
         const modelId = typeof body.modelId === 'string' ? body.modelId : undefined;
         if (managedConfig && body.modelId !== undefined && (!modelId || !Object.hasOwn(managedConfig.models, modelId))) {
-          sendError(res, 400, `Unknown ${managedLabel} model`); return;
+          sendError(res, 400, unknownManagedModel('connect', body.modelId)); return;
         }
         const operationId = typeof body.operationId === 'string' ? body.operationId : undefined;
         const previous = operationId && recentConnections.get(operationId);
@@ -970,7 +1019,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         if (managedProcess) {
           const models = await listRoutedModels();
           payload = { object: 'list', data: models.map(({ name, status }) => ({
-            id: name, object: 'model', name, status: { value: status },
+            id: name, object: 'model', name, source: 'preset', status: { value: status },
           })) };
         } else {
           const upstream = await fetchImpl(withPrefix(config.llamaServerUrl, `${llamaPath}${url.search}`), {
@@ -1004,6 +1053,25 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         if (operation.error) target.manager_error = operation.error;
         sendJson(res, 200, payload); return;
       }
+      if (managedConfig && llamaPath === '/props' && req.method === 'GET') {
+        // Pi uses router-level autoload and source=preset to discover selectable models.
+        // The manager handles autoload itself. The child router must keep it disabled.
+        const name = url.searchParams.get('model');
+        if (name === null) {
+          const autoload = !!automaticConnection || autoConnectAvailable ||
+            (config.autoSwitchModels !== false && !!managedProcess?.currentModel &&
+              (await listRoutedModels()).some(model => model.status === 'loaded'));
+          logger.log('debug', `model discovery /props current=${safeModelId(managedProcess?.currentModel)} models_autoload=${autoload}`);
+          sendJson(res, 200, { role: 'router', models_autoload: autoload }); return;
+        }
+        const preset = config.managedLlm?.models[name];
+        if (name !== managedProcess?.currentModel || preset?.backend !== 'llama.cpp') {
+          // Strata and single-model OpenAI servers need not implement llama.cpp metadata.
+          sendJson(res, 200, {}); return;
+        }
+        const query = new URLSearchParams({ model: preset.model, autoload: 'false' });
+        await forward(req, res, config.llamaServerUrl, `/props?${query}`); return;
+      }
       if (llamaPath && req.method === 'GET' && ['/models', '/v1/models', '/props', '/health'].includes(llamaPath)) {
         await forward(req, res, config.llamaServerUrl, `${llamaPath}${url.search}`); return;
       }
@@ -1022,10 +1090,21 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     }
   };
 
+  // Only log known routes and common discovery probes. Other paths may contain credentials.
+  const safePaths = new Set([
+    '/', '/v1/models', '/models', '/props', '/api/tags',
+    '/api/version', '/llama', '/llama/', '/llama/api/tags', '/llama/api/version',
+    '/llama/v1/props', '/llama/v1/health', '/llama/v1/models/', '/llama/v1', '/llama/v1/',
+    '/health', '/status', '/offload', '/offload/cancel', '/offload/finish',
+    '/offload/hold', '/offload/resume', '/generate', '/cancel', '/recover',
+    '/connect', '/workflows', '/models/lora/download', '/llama/v1/chat/completions', '/llama/v1/completions',
+    '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props',
+    '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view',
+    '/comfy/upload/image',
+  ]);
   const server = createServer((req, res) => {
     const startedAt = Date.now();
     const requestedPath = (req.url ?? '/').split('?')[0]!;
-    const safePaths = new Set(['/health', '/status', '/offload', '/offload/cancel', '/offload/finish', '/offload/hold', '/offload/resume', '/generate', '/cancel', '/recover', '/connect', '/workflows', '/models/lora/download', '/llama/v1/chat/completions', '/llama/v1/completions', '/llama/completion', '/llama/models', '/llama/models/sse', '/llama/v1/models', '/llama/props', '/llama/health', '/llama/models/load', '/llama/models/unload', '/comfy/object_info', '/comfy/view', '/comfy/upload/image']);
     const path = safePaths.has(requestedPath) ? requestedPath : requestedPath.startsWith('/workflows/') ? '/workflows/<file>' : '<unknown>';
     void handler(req, res).finally(() => logger.log('debug', `http ${req.method ?? 'GET'} ${path} status=${res.statusCode} duration=${Date.now() - startedAt}ms`));
   });
@@ -1033,6 +1112,11 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     server,
     async start() {
       logger.log('info', `manager starting listen=${config.listenHost}:${config.listenPort} llama=${safeEndpoint(config.llamaServerUrl)} comfyui=${safeEndpoint(config.comfyuiUrl)}`);
+      if (managedConfig && config.logLevel === 'debug') {
+        for (const name of managedModelIds) {
+          logger.log('debug', `model registered ${modelDetails(name)} default=${name === managedConfig.defaultModel}`);
+        }
+      }
       try {
         const state = await runner.status();
         await offload.readJournal();

@@ -10,7 +10,7 @@ export class ManagedLlm implements LlamaAdapter {
   constructor(
     private readonly config: ManagedLlmConfig,
     private readonly url: string,
-    private readonly options: LlamaRouterOptions,
+    private readonly options: LlamaRouterOptions & { onModelMismatch?: (name: string, reported: string[]) => void },
   ) {
     this.routers = {
       'llama.cpp': new LlamaRouterClient(url, { ...options, backend: 'llama.cpp' }),
@@ -33,7 +33,10 @@ export class ManagedLlm implements LlamaAdapter {
           ? await this.openAiModels()
           : await this.routers[preset.backend].listModels();
         actual = observed.find(model => model.name === preset.model);
-        if (!actual) throw new Error(`Managed LLM no longer reports model ${preset.model}`);
+        if (!actual && this.currentModel === current) {
+          this.options.onModelMismatch?.(current, observed.map(model => model.name));
+          throw new Error(`Managed LLM no longer reports model ${preset.model}`);
+        }
       } catch (error) {
         if (this.currentModel === current) throw error;
       }
@@ -82,6 +85,7 @@ export class ManagedLlm implements LlamaAdapter {
 
   private checkInitialModels(name: string, preset: ManagedLlmModel, models: ModelState[]): void {
     if (!models.some(model => model.name === preset.model)) {
+      this.options.onModelMismatch?.(name, models.map(model => model.name));
       throw new Error(`Managed LLM preset ${name} must report model ${preset.model}`);
     }
     if (preset.backend === 'openai' && models.length !== 1) {

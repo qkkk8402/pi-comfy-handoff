@@ -167,6 +167,7 @@ test('named models switch protocols on one port and restart a direct server afte
       for await (const chunk of req) chunks.push(chunk);
       const json = value => res.end(JSON.stringify(value));
       res.setHeader('content-type', 'application/json');
+      if (backend === 'llama.cpp' && req.url === '/props?model=native-citri&autoload=false') return json({ chat_template: 'test-template' });
       if (backend === 'llama.cpp' && req.url === '/props') return json({ models_autoload: false });
       if (backend === 'llama.cpp' && req.url === '/models') {
         return json({ data: [{ id: model, status: { value: loaded ? 'loaded' : 'unloaded' } }] });
@@ -188,7 +189,7 @@ test('named models switch protocols on one port and restart a direct server afte
     env: { TEST_PRESET: backend },
   });
   const config = parseManagerConfig({
-    stateDir: cwd, llamaServerUrl: upstream, logLevel: 'silent',
+    stateDir: cwd, llamaServerUrl: upstream, logLevel: 'debug',
     timeouts: { requestMs: 1_000, modelMs: 2_000, pollMs: 5, settleMs: 100 },
     managedLlm: {
       defaultModel: 'citri', startupTimeoutMs: 2_000, stopTimeoutMs: 500,
@@ -197,10 +198,12 @@ test('named models switch protocols on one port and restart a direct server afte
         broken: { backend: 'openai', command: process.execPath, args: ['-e', 'process.exit(1)'] },
       },
     },
-  }, cwd, {});
+  }, cwd, { CIVITAI_API_KEY: 'fixture-manager-key' });
   const sample = { source: 'nvidia' as const, device: '0', totalMiB: 1000, usedMiB: 100, freeMiB: 900 };
   let switchGate: Promise<void> | undefined;
+  const lines: string[] = [];
   const manager = createManager({ ...config, listenPort: 0 }, {
+    logSink: line => lines.push(line),
     comfy: { async queue() { return { running: [], pending: [] }; }, async free() {} } as unknown as ComfyClient,
     vram: { async read() { return sample; }, async waitForRelease() { await switchGate; return sample; } },
   });
@@ -217,14 +220,44 @@ test('named models switch protocols on one port and restart a direct server afte
     }).data.map(row => [row.id, row.status.value]);
     const infer = (model?: string) => post('/llama/v1/chat/completions', { model, messages: [] });
 
+    const props = async (suffix = '') => (await fetch(base + '/llama/props' + suffix)).json();
+    assert.deepEqual(await props(), { role: 'router', models_autoload: true });
+    const initial = await (await fetch(base + '/llama/models')).json();
+    assert.ok(initial.data.every((row: { source: string }) => row.source === 'preset'));
+    assert.equal((await fetch(base + '/v1/models?key=private-query')).status, 404);
+    assert.ok(lines.some(line => line.includes('GET /v1/models status=404')));
+    assert.ok(lines.every(line => !line.includes('private-query')));
+    assert.equal((await infer('native-citri')).status, 400);
+    assert.ok(lines.some(line => line.includes('nativeIdMatches=["citri"]')));
     await assert.rejects(fetch(upstream + '/props'));
     assert.deepEqual(await catalog(), [['citri', 'unloaded'], ['strata', 'unloaded'], ['direct', 'unloaded'], ['broken', 'unloaded']]);
     // Rejecting a premature generation must leave the first chat free to auto-connect.
     assert.equal((await post('/generate', { id: 'before-chat', workflows: [{}] })).status, 409);
     assert.deepEqual(await (await infer()).json(), { backend: 'llama.cpp', model: 'native-citri', marker: 'llama.cpp' });
-    assert.equal((await infer('unknown')).status, 400);
+    assert.equal((await props()).models_autoload, true);
+    assert.deepEqual(await props('?model=citri&autoload=false'), { chat_template: 'test-template' });
+    assert.deepEqual(await props('?model=strata'), {});
+    const unknown = 'mistyped\n"\u202e-model-fixture-manager-key?token=other-token' + 'x'.repeat(150) + 'omitted-suffix';
+    assert.equal((await post('/llama/v1/chat/completions', {
+      model: unknown, messages: [{ role: 'user', content: 'hidden-prompt-text' }],
+    })).status, 400);
+    assert.equal((await post('/connect', { modelId: 'wrong-connect' })).status, 400);
+    assert.equal((await post('/llama/models/load', { model: 'wrong-load' })).status, 400);
+    const badInference = lines.find(line => line.includes('model infer rejected') && line.includes('mistyped'));
+    assert.ok(badInference?.includes('requested="mistyped\\n\\"\\u{202e}-model-[redacted]?token=[redacted]"'));
+    assert.ok(badInference?.includes('available=["citri", "strata", "direct", "broken"]'));
+    assert.ok(lines.some(line => line.includes('model connect rejected') && line.includes('requested="wrong-connect"')));
+    assert.ok(lines.some(line => line.includes('model load rejected') && line.includes('requested="wrong-load"')));
+    assert.ok(lines.some(line => line.includes('model registered public="citri" native="native-citri" backend=llama.cpp default=true')));
+    assert.ok(lines.some(line => line.includes('model infer resolved requested=<default> public="citri" native="native-citri" backend=llama.cpp')));
+    assert.ok(lines.every(line => !/fixture-manager-key|other-token|hidden-prompt-text|omitted-suffix|[\r\n\u202e]/.test(line)));
+    assert.equal((await infer('x'.repeat(150) + 'truncated-model-suffix')).status, 400);
+    assert.ok(lines.some(line => line.includes(`requested="${'x'.repeat(96)}…"`)));
+    assert.ok(lines.every(line => !line.includes('truncated-model-suffix')));
     assert.deepEqual(await (await infer('strata')).json(), { backend: 'strata', model: 'native-strata', marker: 'strata' });
 
+    assert.deepEqual(await props('?model=strata&autoload=false'), {});
+    assert.equal((await props()).models_autoload, true);
     let releaseSwitch!: () => void;
     switchGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
     const switching = infer('direct');
@@ -243,6 +276,7 @@ test('named models switch protocols on one port and restart a direct server afte
     }
     assert.deepEqual(await catalog(), [['citri', 'unloaded'], ['strata', 'unloaded'], ['direct', 'loaded'], ['broken', 'unloaded']]);
 
+    assert.deepEqual(await props('?model=direct&autoload=false'), {});
     const lease = await post('/offload', { id: 'direct-lease', modelId: 'direct', durationSeconds: 90 });
     assert.equal(lease.status, 200);
     assert.equal((await lease.json()).state, 'offloaded');
@@ -252,10 +286,18 @@ test('named models switch protocols on one port and restart a direct server afte
     await waitFor(catalog, rows => rows.some(([id, status]) => id === 'direct' && status === 'loaded'));
     assert.equal((await infer('direct')).status, 200);
 
+    const direct = config.managedLlm!.models.direct!;
+    const original = direct.model;
+    direct.model = 'wrong-native';
+    try {
+      assert.equal((await infer('direct')).status, 502);
+      assert.ok(lines.some(line => line.includes('model upstream mismatch public="direct" native="wrong-native" backend=openai reported=["native-direct"]')));
+    } finally { direct.model = original; }
     assert.equal((await infer('broken')).status, 502);
     assert.equal((await infer('citri')).status, 503);
     assert.equal((await post('/connect', { modelId: 'citri' })).status, 200);
     assert.equal((await post('/llama/models/unload', { model: 'citri' })).status, 200);
+    assert.equal((await props()).models_autoload, false);
     assert.equal((await infer('direct')).status, 503);
   } finally {
     await manager.close();

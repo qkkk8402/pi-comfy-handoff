@@ -158,10 +158,17 @@ npm run manager -- --config manager.json
 詳細を確認する場合はログレベルを変更します。
 
 ```bash
-npm run manager -- --log-level debug
+npm run manager -- --config manager.json --log-level debug
 ```
 
 `--log-level`は`silent`・`error`・`info`・`debug`を指定でき、既定値は`info`です。JSON設定では`"logLevel": "debug"`と指定します。`debug`ではHTTP要求の結果やVRAM確認の詳細も表示します。トークンやプロンプト本文はログに出力しません。
+
+### モデル名が一致しない場合
+
+- `model registered` の `public` は Pi・Hermes で選ぶ名前、`native` は推論サーバー側の ID です。`backend` は制御方式です。
+- `Unknown managed LLM model`（HTTP 400）は起動前のエラーです。`requested` を `available` の公開名と比較します。`nativeIdMatches` があれば、その公開名に選び直してください。一覧は `npm run models -- list --url http://HOST:8090` で確認できます。
+- `model upstream mismatch` はサーバー起動後の不一致です。`reported` と設定の `native` を比較し、`managedLlm.models.<公開名>.model` を修正してください。Strata は `/health` の `model` を参照します。
+- `managedLlm` でサーバーが未起動のときは、マネージャー自身が `GET /llama/props` に応答します。接続先の確認だけではモデルを起動しません。
 
 ## 関連資料
 
