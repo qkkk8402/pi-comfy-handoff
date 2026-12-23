@@ -14,6 +14,9 @@ test('manager defaults to loopback and disables unbounded LLM autoload behavior'
   assert.equal(config.stateDir, '/host/.pi-comfy-manager');
   assert.equal(config.logLevel, 'info');
   assert.equal(config.generationMinFreeMiB, undefined);
+  assert.equal(config.autoSwitchModels, true);
+  assert.equal(parseManagerConfig({ autoSwitchModels: false }).autoSwitchModels, false);
+  assert.throws(() => parseManagerConfig({ autoSwitchModels: "false" }), /autoSwitchModels must be a boolean/);
   assert.equal(config.loraDirectory, undefined);
   assert.equal(config.loraMaxBytes, 1024 ** 3);
   assert.equal(config.loraDownloadsEnabled, true);
@@ -129,4 +132,22 @@ test('temporary VRAM offload has a configurable positive timeout within the Node
   for (const offloadMaxSeconds of [0, -1, 1.5, 2147484]) {
     assert.throws(() => parseManagerConfig({ offloadMaxSeconds }), /offloadMaxSeconds/);
   }
+});
+
+test('named managed models validate launch settings and allow a CLI default override', () => {
+  const raw = { managedLlm: { defaultModel: 'adaptive', models: {
+    adaptive: { backend: 'llama.cpp', command: './serve.sh', cwd: './citri', args: ['--no-models-autoload'], model: 'native', env: { MODE: 'adaptive' } },
+    strata: { backend: 'strata', command: 'strata' },
+  } } };
+  const { overrides } = parseManagerArgs(['--model', 'strata']);
+  const parsed = parseManagerConfig({ ...raw, ...overrides }, '/host');
+  assert.equal(parsed.managedLlm?.defaultModel, 'strata');
+  assert.deepEqual(parsed.managedLlm?.models.adaptive, {
+    backend: 'llama.cpp', command: './serve.sh', cwd: '/host/citri', args: ['--no-models-autoload'], model: 'native', env: { MODE: 'adaptive' },
+  });
+  assert.equal(parsed.managedLlm?.models.strata?.model, 'strata');
+  assert.throws(() => parseManagerConfig({ ...raw, startupModel: 'missing' }), /--model must name a configured model/);
+  assert.throws(() => parseManagerConfig({ ...raw, llamaServerUrl: 'http://192.168.1.2:8080' }), /loopback HTTP root URL/);
+  assert.throws(() => parseManagerConfig({ startupModel: 'x' }), /--model requires/);
+  assert.throws(() => parseManagerConfig({ managedLlm: { defaultModel: 'bad', models: { bad: { backend: 'openai', command: '/bin/true', env: { MODE: 3 } } } } }), /valid environment names and string values/);
 });

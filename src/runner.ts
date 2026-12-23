@@ -38,7 +38,7 @@ export class Runner {
   private writes: Promise<void> = Promise.resolve();
   private readonly journalPath: string;
   private observedSignature = '';
-  constructor(private readonly config: HostConfig & { llmBackend?: 'llama.cpp' | 'strata' }, private readonly adapters: { llama: LlamaAdapter; comfy: ComfyAdapter; waitForVramRelease?: (minFreeMiB?: number) => Promise<void>; onState?: (state: RunnerStateObservation) => void }) {
+  constructor(private readonly config: HostConfig & { llmBackend?: 'llama.cpp' | 'strata' }, private readonly adapters: { llama: LlamaAdapter; comfy: ComfyAdapter; isStrataModel?: (name: string) => boolean; waitForVramRelease?: (minFreeMiB?: number) => Promise<void>; onState?: (state: RunnerStateObservation) => void }) {
     this.journalPath = join(config.stateDir, 'runner-state.json');
   }
 
@@ -267,7 +267,7 @@ export class Runner {
             try {
               await this.adapters.llama.load(model.name);
             } catch (error) {
-              if (this.config.llmBackend !== 'strata' || state.strataRecoveryAttempted || !isStrataLoadFailure(error)) throw error;
+              if (!(this.adapters.isStrataModel?.(model.name) ?? (this.config.llmBackend === 'strata')) || state.strataRecoveryAttempted || !isStrataLoadFailure(error)) throw error;
               // A confirmed Strata engine death on explicit load gets one unload/load cycle.
               // Never replay any inference request or workflow here.
               state.strataRecoveryAttempted = true;

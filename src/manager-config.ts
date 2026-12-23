@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { resolve } from 'node:path';
 import { DEFAULT_OFFLOAD_MAX_SECONDS, MAX_OFFLOAD_SECONDS } from './offload.js';
-import type { ManagerConfig } from './types.js';
+import type { ManagedLlmModel, ManagerConfig } from './types.js';
 
 function positiveInteger(value: unknown, fallback: number, name: string, allowZero = false): number {
   const number = value ?? fallback;
@@ -101,6 +101,62 @@ function strataConfig(raw: unknown, cwd: string, llamaServerUrl: string): Manage
   };
 }
 
+function requiredString(value: unknown, name: string): string {
+  if (typeof value !== 'string' || !value.trim() || value.includes('\0')) {
+    throw new Error(`${name} must be a nonempty string`);
+  }
+  return value;
+}
+
+function managedLlmConfig(raw: unknown, cwd: string, serverUrl: string, selected: unknown): ManagerConfig['managedLlm'] {
+  if (raw === undefined) return undefined;
+  const value = record(raw, 'managedLlm');
+  const url = new URL(serverUrl);
+  if (!loopbackHost(url.hostname) || url.protocol !== 'http:' || url.pathname !== '/') {
+    throw new Error('llamaServerUrl must be a loopback HTTP root URL when managedLlm is configured');
+  }
+  const source = record(value.models, 'managedLlm.models');
+  const models: Record<string, ManagedLlmModel> = Object.create(null);
+  for (const [id, rawModel] of Object.entries(source)) {
+    requiredString(id, 'managedLlm.models key');
+    const key = `managedLlm.models.${id}`;
+    const item = record(rawModel, key);
+    const backend = item.backend;
+    if (backend !== 'llama.cpp' && backend !== 'strata' && backend !== 'openai') {
+      throw new Error(`${key}.backend must be llama.cpp, strata, or openai`);
+    }
+    const env = item.env === undefined ? undefined : Object.fromEntries(
+      Object.entries(record(item.env, `${key}.env`)).map(([name, setting]) => {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) || typeof setting !== 'string' || setting.includes('\0')) {
+          throw new Error(`${key}.env must contain valid environment names and string values`);
+        }
+        return [name, setting];
+      }),
+    );
+    models[id] = {
+      backend,
+      command: requiredString(item.command, `${key}.command`),
+      cwd: resolve(cwd, requiredString(item.cwd ?? cwd, `${key}.cwd`)),
+      args: item.args === undefined ? [] : argsList(item.args, `${key}.args`),
+      env,
+      model: requiredString(item.model ?? id, `${key}.model`),
+    };
+  }
+  const defaultModel = checkedModel(value.defaultModel, models, 'managedLlm.defaultModel');
+  return {
+    defaultModel: selected === undefined ? defaultModel : checkedModel(selected, models, '--model'),
+    startupTimeoutMs: positiveInteger(value.startupTimeoutMs, 120_000, 'managedLlm.startupTimeoutMs'),
+    stopTimeoutMs: positiveInteger(value.stopTimeoutMs, 30_000, 'managedLlm.stopTimeoutMs'),
+    models,
+  };
+}
+
+function checkedModel(raw: unknown, models: object, name: string): string {
+  const model = requiredString(raw, name);
+  if (!Object.hasOwn(models, model)) throw new Error(`${name} must name a configured model: ${model}`);
+  return model;
+}
+
 export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.cwd(), env: NodeJS.ProcessEnv = process.env): ManagerConfig {
   const llmBackend = raw.llmBackend === undefined ? 'llama.cpp' : raw.llmBackend;
   if (llmBackend !== 'llama.cpp' && llmBackend !== 'strata') throw new Error('llmBackend must be llama.cpp or strata');
@@ -142,9 +198,19 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
   const llamaServerUrl = endpoint(raw.llamaServerUrl, 'http://127.0.0.1:8080', 'llamaServerUrl');
   const strata = strataConfig(raw.strata, cwd, llamaServerUrl);
   if (strata && llmBackend !== 'strata') throw new Error('strata.processManagement managed requires llmBackend=strata');
+  const managedLlm = managedLlmConfig(raw.managedLlm, cwd, llamaServerUrl, raw.startupModel);
+  const autoSwitchModels = raw.autoSwitchModels === undefined ? true : raw.autoSwitchModels;
+  if (typeof autoSwitchModels !== 'boolean') throw new Error('autoSwitchModels must be a boolean');
+  if (managedLlm && strata) throw new Error('Configure either managedLlm or managed Strata');
+  if (raw.startupModel !== undefined && !managedLlm) {
+    if (!strata) throw new Error('--model requires managedLlm or managed Strata');
+    strata.defaultModel = checkedModel(raw.startupModel, strata.models, '--model');
+  }
   return {
     llmBackend,
     strata,
+    managedLlm,
+    autoSwitchModels,
     listenHost,
     logLevel: logLevel as ManagerConfig['logLevel'],
     listenPort: (() => {
@@ -200,6 +266,7 @@ const cliOptions: Record<string, { key: string; type: 'string' | 'number' }> = {
   '--host': { key: 'listenHost', type: 'string' },
   '--port': { key: 'listenPort', type: 'number' },
   '--llama-url': { key: 'llamaServerUrl', type: 'string' },
+  '--model': { key: 'startupModel', type: 'string' },
   '--llm-backend': { key: 'llmBackend', type: 'string' },
   '--comfy-url': { key: 'comfyuiUrl', type: 'string' },
   '--state-dir': { key: 'stateDir', type: 'string' },

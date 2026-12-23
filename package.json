@@ -23,6 +23,7 @@
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",
     "test:hermes": "npm run build && python3 -B tests/hermes_plugin_test.py",
+    "models": "node dist/src/models-cli.js",
     "manager": "node dist/src/manager.js"
   },
   "peerDependencies": {

@@ -14,7 +14,7 @@ ln -s "$PWD/hermes/comfy-handoff" "${HERMES_HOME:-$HOME/.hermes}/plugins/comfy-h
 hermes plugins enable comfy-handoff
 ```
 
-Hermes を起動するシェルで以下を設定します。プロジェクトは入力ファイルと出力の基準になる既存ディレクトリです。モデル ID には manager 配下の LLM の実際の ID を指定します。
+Hermes を起動するシェルで以下を設定します。プロジェクトは入力ファイルと出力の基準になる既存ディレクトリです。モデル ID には manager が公開するモデル ID（複数モデル設定では `managedLlm.models` のキー） を指定します。
 
 ```bash
 export COMFY_PROJECT_ROOT=/absolute/path/to/project
@@ -48,7 +48,11 @@ timeouts:
 
 ## 初回接続と生成
 
-通常はHermesを再起動した後、そのままプロンプトを送れます。LLMが未ロードなら、最初の推論要求時にmanagerが選択モデルへ接続し、ロード完了後に要求を転送します。同一モデルへの同時初回要求は接続操作へ合流します。初回接続に失敗した場合や、手動アンロード後は `/comfy connect` を実行し、必要に応じて `/comfy status` で結果を確認してください。接続中に別モデルを指定した推論は拒否されるため、モデル切替には `/comfy connect` を使います。モデルが未ロードで起動が難しいときは、下記の端末用コマンドから接続できます。ツールが表示されなければ `hermes plugins list` と `hermes tools` で有効化とツールセット `comfy_handoff` を確認します。
+Hermes で同じ custom endpoint の別の公開モデル名を選び、そのまま次のメッセージを送ります。`managedLlm` または子プロセス管理の Strata では、manager が推論要求の `model` に合わせて自動で切り替え、ロード完了後にその要求を転送します。選択しただけでは切り替わりません。`COMFY_MODEL_ID` を毎回変更する必要はありません。
+
+同じモデルへの同時要求は1回の接続に合流します。切り替え中の別モデルへの要求、生成中やオフロード中の推論は拒否されます。補助推論でもモデルが変わるため、意図しない切り替えを避けるには補助推論にも同じ公開名を使ってください。manager 設定の最上位で `"autoSwitchModels": false` を指定すると、初回接続を残して手動切り替えに戻せます。
+
+接続失敗後や手動アンロード後は `/comfy status` で状態を確認し、GPU ホストで `npm run models -- switch MODEL_ID` を実行して対象を明示できます。モデルが未ロードで起動が難しいときは、下記の端末用コマンドから接続できます。ツールが表示されなければ `hermes plugins list` と `hermes tools` で有効化とツールセット `comfy_handoff` を確認します。
 
 例えばプロジェクトに API 形式の portrait.json を置き、「comfy_workflow で portrait.json を検証し、問題がなければ comfy_generate で生成して保存先を教えて」と依頼します。
 
@@ -58,7 +62,7 @@ timeouts:
 
 ## LLMの一時解放
 
-[共通の仕様と復旧手順](README.md#llmを一時的に解放する)に従い、管理プロセスとクライアントを両方更新します。ツールを指定しない `vram_offload` は時間指定だけで使えます。ツールも実行する場合は、Hermesを起動する前に許可する名前をカンマ区切りで設定してください。
+[共通の仕様と復旧手順](docs/operations.md#llmを一時的に解放する)に従い、管理プロセスとクライアントを両方更新します。ツールを指定しない `vram_offload` は時間指定だけで使えます。ツールも実行する場合は、Hermesを起動する前に許可する名前をカンマ区切りで設定してください。
 
 ```bash
 export COMFY_VRAM_OFFLOAD_TOOLS=terminal

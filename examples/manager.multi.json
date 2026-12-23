@@ -1,0 +1,44 @@
+{
+  "llamaServerUrl": "http://127.0.0.1:8080",
+  "comfyuiUrl": "http://127.0.0.1:8188",
+  "autoSwitchModels": true,
+  "managedLlm": {
+    "defaultModel": "citri-adaptive",
+    "startupTimeoutMs": 120000,
+    "stopTimeoutMs": 15000,
+    "models": {
+      "citri-adaptive": {
+        "backend": "llama.cpp",
+        "model": "muse-glimmer-1.5-30b",
+        "command": "/opt/citri/serve.sh",
+        "cwd": "/opt/citri",
+        "args": ["--mode", "adaptive", "--port", "8080", "--no-models-autoload"]
+      },
+      "strata-a": {
+        "backend": "strata",
+        "model": "model-a",
+        "command": "/opt/Strata/.venv/bin/python",
+        "cwd": "/opt/Strata",
+        "args": [
+          "terminal/serve/server.py", "--engine", "strata",
+          "--host", "127.0.0.1", "--port", "8080", "--lazy", "--idle-unload", "0",
+          "--config", "/opt/Strata/configs/model-a.json"
+        ]
+      },
+      "llama-b": {
+        "backend": "llama.cpp",
+        "model": "model-b",
+        "command": "/opt/llama.cpp/build/bin/llama-server",
+        "cwd": "/opt/llama.cpp",
+        "args": ["--host", "127.0.0.1", "--port", "8080", "--models-dir", "/opt/models", "--no-models-autoload"]
+      },
+      "single-c": {
+        "backend": "openai",
+        "model": "model-c",
+        "command": "/opt/llama.cpp/build/bin/llama-server",
+        "cwd": "/opt/llama.cpp",
+        "args": ["--host", "127.0.0.1", "--port", "8080", "-m", "/opt/models/c.gguf", "--alias", "model-c"]
+      }
+    }
+  }
+}

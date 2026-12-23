@@ -123,14 +123,16 @@ export class ManagerClient {
 
   async listModels(): Promise<Array<{ name: string; status: string }>> {
     const value = await this.json('/llama/models');
-    const data = Array.isArray(value?.data) ? value.data : [];
+    const data = Array.isArray(value) ? value : value?.models ?? value?.data;
+    if (!Array.isArray(data)) throw new Error('VRAM manager returned no model catalog');
     return (data as Array<Record<string, unknown>>).flatMap(item => {
-      if (typeof item?.name !== 'string') return [];
+      const name = typeof item?.name === 'string' ? item.name : item?.id;
+      if (typeof name !== 'string') return [];
       // llama-server reports status either as a string or as { value: 'loaded' }.
       const status = typeof item.status === 'string' ? item.status
         : typeof (item.status as Record<string, unknown> | undefined)?.value === 'string'
           ? String((item.status as Record<string, unknown>).value) : 'unknown';
-      return [{ name: item.name, status }];
+      return [{ name, status }];
     });
   }
 

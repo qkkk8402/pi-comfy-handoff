@@ -29,6 +29,8 @@ export interface HostConfig {
 export interface ManagerConfig extends HostConfig {
   llmBackend?: 'llama.cpp' | 'strata';
   strata?: ManagedStrataConfig;
+  managedLlm?: ManagedLlmConfig;
+  autoSwitchModels?: boolean;
   offloadMaxSeconds?: number;
   listenHost: string;
   listenPort: number;
@@ -48,5 +50,19 @@ export interface ManagedStrataConfig {
   startupTimeoutMs: number;
   stopTimeoutMs: number;
   models: Record<string, { args: string[] }>;
+}
+export interface ManagedLlmModel {
+  backend: 'llama.cpp' | 'strata' | 'openai';
+  command: string;
+  cwd: string;
+  args: string[];
+  env?: NodeJS.ProcessEnv;
+  model: string;
+}
+export interface ManagedLlmConfig {
+  defaultModel: string;
+  startupTimeoutMs: number;
+  stopTimeoutMs: number;
+  models: Record<string, ManagedLlmModel>;
 }
 export class OutcomeUnknown extends Error { override name = 'OutcomeUnknown'; }

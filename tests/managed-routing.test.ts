@@ -29,7 +29,7 @@ async function waitFor<T>(read: () => Promise<T>, done: (value: T) => boolean): 
   throw new Error('Timed out waiting for managed model operation');
 }
 
-test('first inference connects an unloaded managed model and later requests cannot switch it', async () => {
+test('first inference connects an unloaded managed Strata model and opt-out blocks later switches', async () => {
   await mkdir('work', { recursive: true });
   const cwd = await mkdtemp(join(process.cwd(), 'work', 'managed-routing-'));
   const port = await freePort();
@@ -53,7 +53,7 @@ test('first inference connects an unloaded managed model and later requests cann
   `;
   const config = parseManagerConfig({
     stateDir: cwd, llmBackend: 'strata', llamaServerUrl: `http://127.0.0.1:${port}`,
-    logLevel: 'silent', listenHost: '127.0.0.1',
+    logLevel: 'silent', listenHost: '127.0.0.1', autoSwitchModels: false,
     timeouts: { requestMs: 1_000, modelMs: 2_000, pollMs: 5, settleMs: 100 },
     strata: {
       processManagement: 'managed', command: process.execPath, cwd,
@@ -147,6 +147,116 @@ test('first inference connects an unloaded managed model and later requests cann
     const restored = await (await fetch(`${base}/llama/health`)).json();
     assert.equal(restored.model, 'a');
     assert.equal(restored.loaded, true);
+  } finally {
+    await manager.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+});
+
+test('named models switch protocols on one port and restart a direct server after offload', async () => {
+  await mkdir('work', { recursive: true });
+  const cwd = await mkdtemp(join(process.cwd(), 'work', 'managed-backends-'));
+  const port = await freePort();
+  const upstream = `http://127.0.0.1:${port}`;
+  const child = `
+    const http = require('node:http');
+    const [backend, model] = process.argv.slice(1);
+    let loaded = backend === 'openai';
+    http.createServer(async (req, res) => {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const json = value => res.end(JSON.stringify(value));
+      res.setHeader('content-type', 'application/json');
+      if (backend === 'llama.cpp' && req.url === '/props') return json({ models_autoload: false });
+      if (backend === 'llama.cpp' && req.url === '/models') {
+        return json({ data: [{ id: model, status: { value: loaded ? 'loaded' : 'unloaded' } }] });
+      }
+      if (backend === 'strata' && req.url === '/health') return json({ service: 'strata', model, loaded });
+      if (backend === 'strata' && req.url === '/v1/status') return json({ service: 'strata', auto_load: true });
+      if (backend === 'openai' && req.url === '/v1/models') return json({ data: [{ id: model }] });
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
+      if (body.model !== model) { res.statusCode = 400; return json({ error: 'wrong native model' }); }
+      if (backend !== 'openai' && ['/models/load', '/v1/load', '/models/unload', '/v1/unload'].includes(req.url)) {
+        loaded = !req.url.endsWith('/unload'); return json({ success: true });
+      }
+      if (loaded && req.url === '/v1/chat/completions') return json({ backend, model, marker: process.env.TEST_PRESET });
+      res.statusCode = 404; json({});
+    }).listen(${port}, '127.0.0.1');
+  `;
+  const preset = (backend: string, native: string) => ({
+    backend, model: native, command: process.execPath, args: ['-e', child, backend, native],
+    env: { TEST_PRESET: backend },
+  });
+  const config = parseManagerConfig({
+    stateDir: cwd, llamaServerUrl: upstream, logLevel: 'silent',
+    timeouts: { requestMs: 1_000, modelMs: 2_000, pollMs: 5, settleMs: 100 },
+    managedLlm: {
+      defaultModel: 'citri', startupTimeoutMs: 2_000, stopTimeoutMs: 500,
+      models: {
+        citri: preset('llama.cpp', 'native-citri'), strata: preset('strata', 'native-strata'), direct: preset('openai', 'native-direct'),
+        broken: { backend: 'openai', command: process.execPath, args: ['-e', 'process.exit(1)'] },
+      },
+    },
+  }, cwd, {});
+  const sample = { source: 'nvidia' as const, device: '0', totalMiB: 1000, usedMiB: 100, freeMiB: 900 };
+  let switchGate: Promise<void> | undefined;
+  const manager = createManager({ ...config, listenPort: 0 }, {
+    comfy: { async queue() { return { running: [], pending: [] }; }, async free() {} } as unknown as ComfyClient,
+    vram: { async read() { return sample; }, async waitForRelease() { await switchGate; return sample; } },
+  });
+  try {
+    await manager.start();
+    const address = manager.server.address();
+    assert.ok(address && typeof address !== 'string');
+    const base = `http://127.0.0.1:${address.port}`;
+    const post = (path: string, body: object) => fetch(base + path, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    const catalog = async () => (await (await fetch(base + '/llama/v1/models')).json() as {
+      data: Array<{ id: string; status: { value: string } }>;
+    }).data.map(row => [row.id, row.status.value]);
+    const infer = (model?: string) => post('/llama/v1/chat/completions', { model, messages: [] });
+
+    await assert.rejects(fetch(upstream + '/props'));
+    assert.deepEqual(await catalog(), [['citri', 'unloaded'], ['strata', 'unloaded'], ['direct', 'unloaded'], ['broken', 'unloaded']]);
+    // Rejecting a premature generation must leave the first chat free to auto-connect.
+    assert.equal((await post('/generate', { id: 'before-chat', workflows: [{}] })).status, 409);
+    assert.deepEqual(await (await infer()).json(), { backend: 'llama.cpp', model: 'native-citri', marker: 'llama.cpp' });
+    assert.equal((await infer('unknown')).status, 400);
+    assert.deepEqual(await (await infer('strata')).json(), { backend: 'strata', model: 'native-strata', marker: 'strata' });
+
+    let releaseSwitch!: () => void;
+    switchGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
+    const switching = infer('direct');
+    try {
+      await waitFor(async () => await (await fetch(base + '/status')).json(), state =>
+        state.modelOperation?.model === 'direct' && state.modelOperation?.phase === 'waiting_for_vram');
+      const joining = infer('direct');
+      assert.equal((await infer('citri')).status, 409);
+      assert.equal((await post('/offload', { id: 'blocked', modelId: 'direct', durationSeconds: 90 })).status, 409);
+      releaseSwitch();
+      for (const response of await Promise.all([switching, joining])) {
+        assert.deepEqual(await response.json(), { backend: 'openai', model: 'native-direct', marker: 'openai' });
+      }
+    } finally {
+      releaseSwitch();
+    }
+    assert.deepEqual(await catalog(), [['citri', 'unloaded'], ['strata', 'unloaded'], ['direct', 'loaded'], ['broken', 'unloaded']]);
+
+    const lease = await post('/offload', { id: 'direct-lease', modelId: 'direct', durationSeconds: 90 });
+    assert.equal(lease.status, 200);
+    assert.equal((await lease.json()).state, 'offloaded');
+    assert.equal((await infer('citri')).status, 503);
+    await assert.rejects(fetch(upstream + '/v1/models'));
+    assert.equal((await post('/offload/finish', { id: 'direct-lease' })).status, 200);
+    await waitFor(catalog, rows => rows.some(([id, status]) => id === 'direct' && status === 'loaded'));
+    assert.equal((await infer('direct')).status, 200);
+
+    assert.equal((await infer('broken')).status, 502);
+    assert.equal((await infer('citri')).status, 503);
+    assert.equal((await post('/connect', { modelId: 'citri' })).status, 200);
+    assert.equal((await post('/llama/models/unload', { model: 'citri' })).status, 200);
+    assert.equal((await infer('direct')).status, 503);
   } finally {
     await manager.close();
     await rm(cwd, { recursive: true, force: true });
