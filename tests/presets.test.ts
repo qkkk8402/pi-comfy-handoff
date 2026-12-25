@@ -133,3 +133,16 @@ test('a dangling preset symlink is not mistaken for an absent manifest', async (
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('shared manifest takes precedence over legacy Pi presets and errors do not silently fall back', async () => {
+  const cwd = await project();
+  try {
+    await writeManifest(cwd, { legacy: { workflow: 'workflows/example.json', inputs: {} } });
+    assert.equal((await listComfyPresets(cwd))[0]?.name, 'legacy');
+    await mkdir(join(cwd, '.comfy-handoff'));
+    await writeProjectJson(cwd, '.comfy-handoff/presets.json', { version: 1, presets: {} });
+    assert.deepEqual(await listComfyPresets(cwd), []);
+    await writeFile(join(cwd, '.comfy-handoff/presets.json'), '{');
+    await assert.rejects(listComfyPresets(cwd), /invalid JSON/);
+  } finally { await rm(cwd, { recursive: true, force: true }); }
+});

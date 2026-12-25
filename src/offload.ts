@@ -123,6 +123,14 @@ export class Offload {
     return this.track(this.beginCancellation(Date.now(), 'requested'));
   }
 
+  // Operator command: reserve restoration synchronously, before another
+  // client can resume the held tools. Normal tool completion uses finish().
+  finishHeld(id: string): Promise<OffloadStatus> | undefined {
+    if (this.current?.id !== id || this.current.state !== 'offloaded' || this.current.mode !== 'held' ||
+        this.modeChange || this.task || this.closing) return;
+    return this.track(this.restore());
+  }
+
   async finish(id: string): Promise<OffloadStatus> {
     if (this.modeChange) await this.modeChange.catch(() => undefined);
     if (this.current?.id !== id) return this.get(id)!;

@@ -245,3 +245,19 @@ test('ambiguous model selection is rejected without changing either service', as
     assert.deepEqual(llama.calls, []); assert.deepEqual(comfy.calls, []);
   });
 });
+
+test('external queue and inference drain failure never free another workload or pause a resident model', async () => {
+  await setup(async (runner, llama, comfy) => {
+    comfy.q.running = ['external'];
+    const busy = await runner.generate([workflow]);
+    assert.equal(busy.state, 'failed');
+    assert.match(busy.error!, /queue is not empty/);
+    comfy.q.running = [];
+    const timeout = await runner.generate([workflow], { onAccepted() { throw new Error('drain timeout'); } });
+    assert.equal(timeout.state, 'failed');
+    assert.equal(timeout.error, 'drain timeout');
+    assert.deepEqual(comfy.calls, []);
+    assert.deepEqual(llama.calls, []);
+    assert.equal((await runner.generate([workflow])).state, 'complete');
+  });
+});

@@ -1,0 +1,143 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "moss_image_sft_bf16.safetensors",
+   "weight_dtype": "default"
+  },
+  "_meta": {
+   "title": "MOSS SFT (bf16)"
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+   "type": "moss_image"
+  },
+  "_meta": {
+   "title": "Qwen3.5 9B TE"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "flux2-vae_small.safetensors"
+  },
+  "_meta": {
+   "title": "FLUX.2 small VAE"
+  }
+ },
+ "4": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "RAW photography, candid, 35mm film look, warm evening lamp light in a small apartment bedroom, shallow depth of field, shot from the side of the bed, both people visible from hips up.\nTwo Japanese adults having sex on a bed, both nude. A slim woman in her mid twenties with straight black hair, a small chest and narrow hips lies on her back with her head on a pillow, her knees bent, one arm bent with her hand resting on the man's shoulder. A man in his late twenties of average build is above her on his hands and knees, supporting his weight on his forearms, his face close to hers, their foreheads nearly touching, eyes closed, calm and quiet rather than dramatic. Their hips are joined.\nTwo clearly separate bodies with correct arms, hands, legs and feet, natural skin folds and contact shadows where their bodies meet, the woman's small breasts and narrow hips, the man's natural average build. Their skin is matte with visible pores and natural uneven tone, no shine, no oil, no sweat sheen, no makeup, no jewellery. East Asian facial features, black hair.\nAround them: rumpled sheets, a pillow, a bedside lamp glowing warmly, a dark window."
+  },
+  "_meta": {
+   "title": "Positive 3b"
+  }
+ },
+ "5": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "worst quality, low quality, bad anatomy, bad hands, extra fingers, watermark, jpeg artifacts, glossy skin, plastic skin, airbrushed skin, heavy makeup, jewellery, fused bodies, merged limbs, extra limbs, three people"
+  },
+  "_meta": {
+   "title": "Negative"
+  }
+ },
+ "6": {
+  "class_type": "SkipLayerGuidanceDiTSimple",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "double_layers": "",
+   "single_layers": "22",
+   "start_percent": 0,
+   "end_percent": 0.5
+  },
+  "_meta": {
+   "title": "SLG layer 22, first half"
+  }
+ },
+ "7": {
+  "class_type": "EmptyFlux2LatentImage",
+  "inputs": {
+   "width": 1216,
+   "height": 832,
+   "batch_size": 1
+  },
+  "_meta": {
+   "title": "Latent 1216x832"
+  }
+ },
+ "8": {
+  "class_type": "KSampler",
+  "inputs": {
+   "seed": 20261306,
+   "steps": 30,
+   "cfg": 4.5,
+   "sampler_name": "res_multistep",
+   "scheduler": "simple",
+   "denoise": 1,
+   "model": [
+    "6",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "negative": [
+    "5",
+    0
+   ],
+   "latent_image": [
+    "7",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "30 steps CFG4.5"
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "8",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "VAE Decode"
+  }
+ },
+ "10": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "moss-probe/jp-couple-sex",
+   "images": [
+    "9",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Save"
+  }
+ }
+}

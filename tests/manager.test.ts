@@ -24,7 +24,13 @@ async function close(server: Server) {
   server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
 }
 
-test('manager gates new inference and drains a disconnected response before unloading the LLM', async () => {
+for (const wait of [false, true]) test(`manager ${wait ? 'parks' : 'rejects'} new inference and drains a disconnected response before unloading the LLM`, async t => {
+  const previous = process.env.COMFY_INFERENCE_WAIT_MS;
+  process.env.COMFY_INFERENCE_WAIT_MS = wait ? '5000' : '0';
+  t.after(() => {
+    if (previous === undefined) delete process.env.COMFY_INFERENCE_WAIT_MS;
+    else process.env.COMFY_INFERENCE_WAIT_MS = previous;
+  });
   await mkdirWork();
   const cwd = resolve('work/manager-live');
   const events: string[] = [];
@@ -88,8 +94,15 @@ test('manager gates new inference and drains a disconnected response before unlo
     assert.equal(acceptedState.id, 'stable-job-id');
     assert.equal(acceptedState.state, 'running');
     assert.equal(events.includes('llm-unload'), false);
-    const blocked = await fetch(`${base}/llama/v1/chat/completions`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } });
-    assert.equal(blocked.status, 503);
+    const blocked = fetch(`${base}/llama/v1/chat/completions`, { method: 'POST', body: '{}', headers: { 'content-type': 'application/json' } });
+    if (wait) {
+      for (let i = 0; i < 100; i++) {
+        const status = await (await fetch(`${base}/status`)).json() as { waitingInference: number };
+        if (status.waitingInference === 1) break;
+        assert.ok(i < 99);
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+    } else assert.equal((await blocked).status, 503);
 
     abort.abort(); await inference;
     await new Promise(resolve => setTimeout(resolve, 20));
@@ -119,6 +132,11 @@ test('manager gates new inference and drains a disconnected response before unlo
       await new Promise(resolve => setTimeout(resolve, 5));
     }
     assert.equal(completed, true, 'generation and LLM restoration should finish');
+    if (wait) {
+      assert.equal((await blocked).status, 200);
+      assert.equal(events.filter(e => e === 'inference-start').length, 2);
+      assert.ok(events.lastIndexOf('inference-start') > events.indexOf('llm-load'));
+    }
     assert.deepEqual(releaseThresholds, [9000, 1000]);
     assert.equal(model, 'loaded');
     const capturedLogs = logLines.join('\n');
@@ -779,6 +797,7 @@ test('manager reserves VRAM through offload, restart and explicit restoration', 
     const offloaded = await (await pending).json();
     assert.equal(offloaded.state, 'offloaded');
     assert.equal(offloaded.mode, 'running');
+    assert.equal((await post('/offload/finish', { id, requireHeld: true })).status, 409);
     assert.ok(offloaded.expiresAt > Date.now());
     assert.deepEqual(await (await post('/offload', request)).json(), offloaded);
     assert.equal(unloads, 1);
@@ -814,6 +833,11 @@ test('manager reserves VRAM through offload, restart and explicit restoration', 
     assert.equal(loads, 1);
     assert.deepEqual(thresholds, [9000, 8000]);
     assert.equal((await post('/llama/v1/chat/completions', {})).status, 200);
+
+    const heldId = 'held-offload';
+    await post('/offload', { ...request, id: heldId });
+    await post('/offload/hold', { id: heldId });
+    assert.equal((await (await post('/offload/finish', { id: heldId, requireHeld: true })).json()).state, 'complete');
 
     const shortId = 'short-offload';
     assert.equal((await post('/offload', { ...request, id: shortId, durationSeconds: 60 })).status, 200);

@@ -1,6 +1,15 @@
 # pi-comfy-handoff
 
-Pi や Hermes から、1 枚の GPU で LLM と ComfyUI を交互に使えます。画像・動画の生成前に LLM を VRAM から解放し、生成後に元のモデルを読み込みます。文字起こしなど、ほかの GPU 作業のために一時解放することもできます。
+[Hermes Agent](HERMES.md) から、1 枚の GPU で LLM と ComfyUI を交互に使えます。画像・動画の生成前に LLM を VRAM から解放し、生成後に元のモデルを読み込みます。文字起こしなど、ほかの GPU 作業のために一時解放することもできます。
+
+Hermes をメインクライアントとして開発しています。[Pi 拡張](docs/pi.md) も同じ Manager と生成処理を利用できます。既存の Pi 設定は引き続き有効です。
+
+- 初めて使う場合は、下記の GPU ホストを準備してから [Hermes の導入](HERMES.md) に進んでください。
+- Telegram や Discord からの操作は [Gateway の設定](HERMES.md#gateway-のチャット連携) を参照してください。
+- 独自スクリプトを使っている場合は [移行手順と対応表](docs/hermes-migration.md) を参照してください。
+- [16 件のテンプレートを使う](docs/hermes-migration.md#プリセットを導入する) ／ [定期ジョブ](automation/README.md) ／ [推論計測](docs/metrics.md)
+
+[変更履歴](CHANGELOG.md) ／ [実機確認と切り戻し](docs/hermes-migration.md#v020-の実機確認)
 
 ## GPUホストの準備
 
@@ -40,14 +49,23 @@ llama-server --models-dir /path/to/models --no-models-autoload
 npm run manager
 ```
 
-## Pi または Hermes を接続する
+## Hermes を接続する
 
 以下は同じマシンで使う例です。別のマシンから接続する場合は、[待ち受け先と認証](docs/manager.md#認証)を設定し、`127.0.0.1` を GPU ホストのアドレスに置き換えます。
 
-- **Pi** — `pi install git:github.com/qkkk8402/pi-comfy-handoff` で拡張を導入します。`/login llama.cpp` に `http://127.0.0.1:8090/llama`、`/comfy` の接続設定に `http://127.0.0.1:8090` を指定します。
 - **Hermes** — [プラグインを導入](HERMES.md)し、custom provider の `base_url` に `http://127.0.0.1:8090/llama/v1` を指定します。
+- **Pi 互換拡張** — `pi install git:github.com/qkkk8402/pi-comfy-handoff` で拡張を導入します。`/login llama.cpp` に `http://127.0.0.1:8090/llama`、`/comfy` の接続設定に `http://127.0.0.1:8090` を指定します。
+
 
 モデルを選んでメッセージを送ります。マネージャーに登録したモデルは、**選択後の最初の推論で自動的に切り替わります**。接続後は「60 秒だけ LLM を解放して」と頼むと、一時解放と復帰を試せます。
+
+Hermes の環境変数を設定した端末からも、LLM を介さずに操作できます。
+
+```bash
+npm run handoff -- doctor
+npm run handoff -- status
+npm run handoff -- help
+```
 
 ## 主な設定とコマンド
 

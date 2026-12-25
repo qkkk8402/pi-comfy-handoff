@@ -1,8 +1,10 @@
+import { controlOffload, inspectHandoff, monitor, repair, waitReady } from './handoff-control.js';
+import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline';
 import { offloadDescription, offloadParameters, runOffload } from './offload-client.js';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, unlink } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
+import { resolve, isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Check } from 'typebox/value';
 import { ComfyClient } from './comfy.js';
@@ -47,7 +49,8 @@ export async function preferLoadedModel(manager: ManagerClient, ctx: ClientToolC
 }
 
 async function createRuntime(probeModel: boolean) {
-  const cwd = process.cwd();
+  const cwd = process.env.COMFY_PROJECT_ROOT || process.cwd();
+  if (!isAbsolute(cwd)) throw new Error('COMFY_PROJECT_ROOT must be absolute');
   const pollMs = positiveInteger(process.env.COMFY_POLL_MS, 1000, 'COMFY_POLL_MS');
   // parseConfig receives only environment-derived values. Hermes must not inspect
   // the Pi config file, which may contain unrelated manager credentials/settings.
@@ -199,11 +202,11 @@ async function runHermesOffload(): Promise<void> {
   }
 }
 
-async function runTool(name: string): Promise<unknown> {
+async function runTool(name: string, payload?: string): Promise<unknown> {
   const runtime = await createRuntime(true);
   const tool = runtime.tools.find(candidate => candidate.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
-  const raw = await readStdin();
+  const raw = payload ?? await readStdin();
   let args: JsonRecord;
   try { args = object(JSON.parse(raw), 'Tool arguments'); }
   catch (error) { throw new Error(`Invalid tool JSON: ${errorText(error)}`); }
@@ -220,7 +223,19 @@ async function runTool(name: string): Promise<unknown> {
       }, runtime.ctx);
       return result.details;
     };
-    return name === 'comfy_generate' ? await withRunLock(runtime.config.stateDir, execute) : await execute();
+    if (name !== 'comfy_generate') return await execute();
+    return await withRunLock(runtime.config.stateDir, async () => {
+      try { return await execute(); }
+      finally {
+        const dir = process.env.COMFY_GEN_STATE_DIR;
+        if (dir && isAbsolute(dir)) {
+          try {
+            await mkdir(dir, { recursive: true });
+            await writeFile(resolve(dir, 'last_busy'), String(Math.floor(Date.now() / 1000)));
+          } catch { emit({ progress: { message: 'Could not update last_busy' } }); }
+        }
+      }
+    });
   } finally {
     process.removeListener('SIGINT', interrupt);
     process.removeListener('SIGTERM', interrupt);
@@ -231,11 +246,11 @@ async function commandStatus(): Promise<RunState> {
   return (await createRuntime(false)).manager.status();
 }
 
-async function commandConnect(): Promise<RunState> {
-  const runtime = await createRuntime(true);
+async function commandConnect(target?: string): Promise<RunState> {
+  const runtime = await createRuntime(!target);
   const operationId = randomUUID();
   let connectFailure: string | undefined;
-  await connectAndWait(runtime.manager, runtime.ctx.model?.id, operationId, {
+  await connectAndWait(runtime.manager, target ?? runtime.ctx.model?.id, operationId, {
     signal: undefined,
     ui: {
       notify(message, level) {
@@ -303,6 +318,14 @@ async function commandRecover(id: string): Promise<RunState> {
 
 async function main(argv: string[]): Promise<void> {
   const [command, arg] = argv;
+  if (command === '--help' || command === 'help') {
+    console.log(`npm run handoff -- COMMAND
+  status | doctor | monitor [--repair] | models | switch MODEL | connect | wait-ready [SECONDS]
+  generate PATH | generate --preset NAME [--inputs JSON] [--count 1..8]
+  pending | resume [ID] | forget ID | cancel ID | recover ID | repair
+  offload status | offload cancel ID | offload finish ID`);
+    return;
+  }
   if (command === 'schemas' && argv.length === 1) {
     const schemas = (await createRuntime(false)).tools.map(({ name, description, parameters, promptGuidelines }) => ({
       name, description: [description, ...(promptGuidelines ?? [])].join(' '), parameters,
@@ -334,7 +357,80 @@ async function main(argv: string[]): Promise<void> {
     emit({ result });
     return;
   }
-  throw new Error('Usage: hermes.js schemas | tool <name> | status | connect | resume [id] | cancel <id> | recover <id>');
+  if (command === 'generate') {
+    const { values, positionals } = parseArgs({ args: argv.slice(1), allowPositionals: true, options: {
+      preset: { type: 'string' }, inputs: { type: 'string' }, count: { type: 'string' },
+    } });
+    if (positionals.length > 1) throw new Error('Specify one workflow file or a preset');
+    const result = await runTool('comfy_generate', JSON.stringify({
+      path: positionals[0], preset: values.preset,
+      inputs: values.inputs === undefined ? undefined : object(JSON.parse(values.inputs), 'inputs'),
+      count: values.count === undefined ? undefined : positiveInteger(values.count, 1, 'count'),
+    }));
+    emit({ result });
+    if (!result || (result as RunState).state !== 'complete') process.exitCode = 1;
+    return;
+  }
+  if (command === 'switch' && argv.length === 2 && arg?.trim()) {
+    emit({ result: await commandConnect(arg) }); return;
+  }
+  const { manager, comfy, config } = await createRuntime(false);
+  if (command === 'monitor' && (argv.length === 1 || (argv.length === 2 && arg === '--repair'))) {
+    const reserve = () => withRunLock(config.stateDir, async () => {
+      const file = resolve(config.stateDir, 'last-recovery');
+      const last = await readFile(file, 'utf8').catch(error => {
+        if (error.code === 'ENOENT') return '0';
+        throw error;
+      });
+      if (!/^\d+$/.test(last) || Date.now() - Number(last) < 30 * 60_000) return false;
+      await writeFile(file, String(Date.now()), { mode: 0o600 });
+      return true;
+    });
+    const result = await monitor(manager, arg ? reserve : undefined);
+    emit({ result });
+    if (result.unhealthy) process.exitCode = 1;
+    return;
+  }
+  if (command === 'offload' && ((argv.length === 2 && arg === 'status') ||
+      (argv.length === 3 && (arg === 'cancel' || arg === 'finish')))) {
+    emit({ result: await controlOffload(manager, arg, argv[2]) }); return;
+  }
+  if (command === 'forget' && argv.length === 2 && arg) {
+    const result = await withRunLock(config.stateDir, async () => {
+      const local = localRun(await manager.readLocalRun());
+      if (local.id !== arg) throw new Error('Saved run ID does not match. Check /comfy pending.');
+      const remote = await manager.status();
+      if (remote.id === arg) throw new Error('Run is still tracked. Use /comfy resume or /comfy recover.');
+      await manager.clearLocalRun();
+      return { forgotten: arg, scope: 'local' };
+    });
+    emit({ result }); return;
+  }
+  if (command === 'wait-ready' && argv.length <= 2) {
+    const seconds = positiveInteger(arg, 180, 'timeout');
+    if (seconds > 86400) throw new Error('Maximum timeout is 86400 seconds');
+    emit({ result: await waitReady(manager, seconds) }); return;
+  }
+  if (argv.length === 1) {
+    if (command === 'pending') {
+      emit({ result: { pending: await manager.readLocalRun() ?? null } }); return;
+    }
+    if (command === 'models') { emit({ result: await manager.listModels() }); return; }
+    if (command === 'repair') { emit({ result: await repair(manager, commandConnect) }); return; }
+    if (command === 'doctor') {
+      const state = await manager.status();
+      const checks = await Promise.allSettled([manager.listModels(), comfy.objectInfo()]);
+      const [catalog, nodes] = checks;
+      const models = catalog.status === 'fulfilled' ? catalog.value : { error: errorText(catalog.reason) };
+      const comfyNodes = nodes.status === 'fulfilled' ? Object.keys(nodes.value).length : { error: errorText(nodes.reason) };
+      const health = inspectHandoff(state);
+      emit({ result: { ...health, managerPhase: state.managerPhase, models, comfyNodes,
+        pending: (await manager.readLocalRun<LocalRun>())?.id ?? null } });
+      if (health.stalled || health.recoveryId || checks.some(c => c.status === 'rejected')) process.exitCode = 1;
+      return;
+    }
+  }
+  throw new Error('Usage: hermes.js status | doctor | models | switch MODEL | connect | generate PATH | pending | resume [ID] | forget ID | cancel ID | recover ID | repair | wait-ready [SECONDS] | offload status | offload cancel|finish ID | tool NAME | schemas');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

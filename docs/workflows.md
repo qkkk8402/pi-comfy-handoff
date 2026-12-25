@@ -89,11 +89,13 @@ Bashでは次のように起動すると、入力したキーをコマンド履�
 
 ## 定番ワークフローをプリセットとして使う
 
-API形式でエクスポートしたワークフローをプロジェクト内に置き、`.pi/comfy-presets.json` に名前と変更を許可する入力を定義します。[設定例](../examples/comfy-presets.example.json) と [標準のテキスト画像生成ワークフロー](../examples/text-to-image.api.json) を使う場合は、プロジェクトルートから次のように配置します。
+Hermes と Pi は同じファイルを読みます。共通設定がない場合は従来の `.pi/comfy-presets.json` を使います。両方存在する場合は共通設定を優先し、マージはしません。[同梱テンプレートの利用例](hermes-migration.md#プリセットを導入する) もあります。
+
+API形式でエクスポートしたワークフローをプロジェクト内に置き、`.comfy-handoff/presets.json` に名前と変更を許可する入力を定義します。[設定例](../examples/comfy-presets.example.json) と [標準のテキスト画像生成ワークフロー](../examples/text-to-image.api.json) を使う場合は、プロジェクトルートから次のように配置します。
 
 ```bash
-mkdir -p .pi workflows
-cp /path/to/pi-comfy-handoff/examples/comfy-presets.example.json .pi/comfy-presets.json
+mkdir -p .comfy-handoff workflows
+cp /path/to/pi-comfy-handoff/examples/comfy-presets.example.json .comfy-handoff/presets.json
 cp /path/to/pi-comfy-handoff/examples/text-to-image.api.json workflows/text-to-image.api.json
 ```
 

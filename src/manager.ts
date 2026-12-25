@@ -14,6 +14,8 @@ import { discoverLoraDirectory } from './lora-directory.js';
 import { DEFAULT_OFFLOAD_MAX_SECONDS, Offload } from './offload.js';
 import { Runner, type RunState } from './runner.js';
 import { createStrataEngineDeathObserver } from './strata-recovery.js';
+import { InferenceWait } from './inference-wait.js';
+import { observeInferenceResponse } from './inference-metrics.js';
 import { errorCode, ManagerLogger, safeEndpoint, type LogSink } from './logger.js';
 import { createVramMonitor, type VramMonitor } from './vram.js';
 import type { ComfyAdapter, LlamaAdapter, ManagerConfig, Workflow } from './types.js';
@@ -102,13 +104,15 @@ function withPrefix(base: string, path: string): string {
   return upstream.toString();
 }
 
-async function pipeResponse(response: Response, res: ServerResponse, keepReading = false, observer?: ReturnType<typeof createStrataEngineDeathObserver>): Promise<void> {
+async function pipeResponse(response: Response, res: ServerResponse, keepReading = false, observer?: ReturnType<typeof createStrataEngineDeathObserver>,
+  onChunk?: (chunk: Uint8Array) => void): Promise<void> {
   res.writeHead(response.status, response.statusText, Object.fromEntries(
     SAFE_HEADERS.flatMap(name => { const value = response.headers.get(name); return value === null ? [] : [[name, value]]; }),
   ));
   if (!response.body) { res.end(); return; }
   for await (const chunk of response.body) {
     observer?.write(chunk);
+    onChunk?.(chunk);
     if (res.destroyed || res.writableEnded) {
       if (!keepReading) return;
       continue;
@@ -187,6 +191,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     ? config.managedLlm.models[model]?.backend === 'strata'
     : strata;
   const logger = new ManagerLogger(config.logLevel ?? 'info', dependencies.logSink);
+  const inferenceMetrics = process.env.COMFY_INFERENCE_METRICS === '1' && !['silent', 'error'].includes(config.logLevel ?? 'info');
   const timers = new Set<NodeJS.Timeout>();
   const redactSecrets = (input: string): string => {
     let detail = input;
@@ -291,6 +296,8 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   } });
   let acceptingInference = true;
   let inFlight = 0;
+  let generating = false;
+  const inferenceWait = new InferenceWait();
   let loraDownloadActive = false;
   let transition: 'generation' | 'model' | 'offload' | undefined;
   let autoConnectAvailable = true;
@@ -398,7 +405,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     catch (error) { sample = { source: 'host', error: error instanceof Error ? error.message : 'VRAM telemetry unavailable' }; }
     const selected = operationId === undefined ? modelOperationState : recentConnections.get(operationId)?.operation;
     const operation = selected ? { ...selected, elapsedMs: selected.state === 'complete' || selected.state === 'failed' ? selected.elapsedMs : Date.now() - selected.startedAt } : undefined;
-    return { ...publicState(state), inferenceRequests: inFlight, vram: sample, managerPhase: transition ?? (acceptingInference ? 'llm_ready' : 'paused'), ...(operation ? { modelOperation: operation } : {}), offload: offload.get() };
+    return { ...publicState(state), inferenceRequests: inFlight, waitingInference: inferenceWait.size, vram: sample, managerPhase: transition ?? (acceptingInference ? 'llm_ready' : 'paused'), ...(operation ? { modelOperation: operation } : {}), offload: offload.get() };
   };
   const updateGate = async (state?: RunState): Promise<void> => {
     const current = state ?? await runner.status();
@@ -406,6 +413,8 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     acceptingInference = ['complete', 'failed', 'cancelled', 'idle'].includes(current.state);
     trackStrataHandoff(current);
     transition = undefined;
+    generating = false;
+    inferenceWait.release();
     if (wasAccepting !== acceptingInference) logger.log('info', `inference ${acceptingInference ? 'resumed' : 'paused'} run=${'id' in current ? current.id : 'none'} state=${current.state}`);
   };
   const forward = async (req: IncomingMessage, res: ServerResponse, base: string, path: string, keepReading = false, rawBody?: string, onEngineDeath?: () => void): Promise<void> => {
@@ -421,6 +430,12 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     const body = rawBody ?? (streamedBody ? Readable.toWeb(req) as ReadableStream<Uint8Array> : undefined);
     let response: Response;
     const upstreamUrl = withPrefix(base, path);
+    const inferencePath = path.split('?', 1)[0]!;
+    const measure = inferenceMetrics && base === config.llamaServerUrl && isInference(inferencePath, req.method ?? '');
+    const startedAt = measure ? performance.now() : undefined;
+    const logMetrics = (fields: object) => {
+      if (startedAt !== undefined) logger.log('info', `inference_metrics ${JSON.stringify({ path: inferencePath, wall_ms: Math.round(performance.now() - startedAt), ...fields })}`);
+    };
     try {
       response = await fetchImpl(upstreamUrl, {
         method: req.method,
@@ -430,13 +445,23 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         redirect: 'error',
       });
     } catch (error) {
+      logMetrics({ outcome: 'upstream_unavailable' });
       const endpoint = new URL(upstreamUrl);
       const detail = error instanceof Error ? error.message : String(error);
       const cause = (error as Error & { cause?: NodeJS.ErrnoException })?.cause;
       const code = (error as NodeJS.ErrnoException)?.code ?? cause?.code;
       throw new Error(`${req.method} ${endpoint.origin}${endpoint.pathname} request to upstream failed${code ? ` (${code})` : ''}: ${detail}`);
     }
-    await pipeResponse(response, res, keepReading, onEngineDeath && createStrataEngineDeathObserver(response, onEngineDeath));
+    const metrics = measure ? observeInferenceResponse(response) : undefined;
+    let outcome = 'response';
+    try {
+      await pipeResponse(response, res, keepReading, onEngineDeath && createStrataEngineDeathObserver(response, onEngineDeath), metrics?.write);
+    } catch (error) {
+      outcome = 'response_interrupted';
+      throw error;
+    } finally {
+      if (metrics) logMetrics({ status: response.status, outcome, ...metrics.finish() });
+    }
   };
 
   const reserveModelConnection = (operation: 'connect' | 'recover', modelId?: string, id: string = randomUUID()): ModelOperation => {
@@ -523,6 +548,11 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     const paused = () => sendError(res, 503, !transition && modelOperationState?.state === 'failed'
       ? 'Model operation failed. Reconnect the model through /comfy.'
       : `LLM inference is paused while GPU models are switching${transition ? ` (${activeOperationDetail()})` : ''}`);
+    if (ready && generating && transition === 'generation') {
+      const pending = inferenceWait.park(res);
+      if (pending) await pending;
+      if (res.destroyed) return;
+    }
     if (!ready || (!automaticConnection && (!acceptingInference || transition))) return paused();
 
     const rawBody = await readBody(req);
@@ -752,6 +782,12 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           sendJson(res, 200, { ...state, remainingMs: Math.max(0, state.expiresAt - Date.now()) });
           return;
         }
+        if (path === '/offload/finish' && body.requireHeld === true) {
+          const finished = offload.finishHeld(id);
+          if (!finished) throw new HttpError(409, 'Lease is no longer held');
+          sendJson(res, 200, await finished);
+          return;
+        }
         const state = path === '/offload/finish' ? await offload.finish(id) : await offload.cancel(id);
         sendJson(res, 200, state);
         return;
@@ -889,9 +925,10 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           onAccepted: async state => {
             logger.log('info', `generation accepted run=${state.id} workflows=${workflows.length} model=${state.model ?? 'default'}`);
             acceptOnce(state);
-            await waitForInference();
+            await waitForInference(config.timeouts.modelMs);
           },
         });
+        generating = true;
         job = { id: body.id, modelId: typeof body.modelId === 'string' ? body.modelId : undefined, workflows: structuredClone(workflows), accepted, task };
         const startedAt = Date.now();
         const heartbeat = setInterval(() => {
@@ -915,6 +952,8 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
             // can be retried after the journal is repaired.
             acceptingInference = false;
             transition = undefined;
+            generating = false;
+            inferenceWait.release();
             logger.log('error', `generation gate remains closed; runner journal could not be read: ${safeError(gateError)}`);
           }
           if (!acceptedOnce) reject(new HttpError(409, error instanceof Error ? error.message : String(error)));
@@ -1161,6 +1200,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       for (const timer of timers) clearInterval(timer);
       timers.clear();
       ready = false;
+      inferenceWait.release();
       server.closeAllConnections();
       if (server.listening) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
       await offload.close();

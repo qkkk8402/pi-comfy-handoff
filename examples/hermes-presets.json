@@ -1,0 +1,272 @@
+{
+  "version": 1,
+  "presets": {
+    "genid-20261217-duet-china-ume": {
+      "description": "Illustrious SDXL workflow with the China Ume duet LoRA stack.",
+      "workflow": "templates/genid-20261217-duet-china-ume.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "5", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "6", "input": "text", "type": "string" },
+        "width": { "nodeId": "10", "input": "width", "type": "integer" },
+        "height": { "nodeId": "10", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "10", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "2", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "2", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "2", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "2", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "2", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "2", "input": "denoise", "type": "number" }
+      }
+    },
+    "h3-anime-edit-banzai": {
+      "description": "MiniMax H3 anime image editing. Set image to a filename in the ComfyUI input directory.",
+      "workflow": "templates/h3-anime-edit-banzai.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "prompt", "type": "string", "required": true },
+        "image": { "nodeId": "10", "input": "image", "type": "string", "required": true },
+        "width": { "nodeId": "4", "input": "width", "type": "integer" },
+        "height": { "nodeId": "4", "input": "height", "type": "integer" },
+        "seed": { "nodeId": "6", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "6", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "6", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "6", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "6", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "6", "input": "denoise", "type": "number" }
+      }
+    },
+    "h3-anime-flat": {
+      "description": "MiniMax H3 flat-color anime illustration.",
+      "workflow": "templates/h3-anime-flat.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "prompt", "type": "string", "required": true },
+        "width": { "nodeId": "4", "input": "width", "type": "integer" },
+        "height": { "nodeId": "4", "input": "height", "type": "integer" },
+        "seed": { "nodeId": "6", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "6", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "6", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "6", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "6", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "6", "input": "denoise", "type": "number" }
+      }
+    },
+    "h3-image-t2i": {
+      "description": "MiniMax H3 text-to-image generation.",
+      "workflow": "templates/h3-image-t2i.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "prompt", "type": "string", "required": true },
+        "width": { "nodeId": "4", "input": "width", "type": "integer" },
+        "height": { "nodeId": "4", "input": "height", "type": "integer" },
+        "seed": { "nodeId": "6", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "6", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "6", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "6", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "6", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "6", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-n1a": {
+      "description": "MOSS photography variant n1a.",
+      "workflow": "templates/moss-n1a.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-n1b": {
+      "description": "MOSS photography variant n1b.",
+      "workflow": "templates/moss-n1b.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-n2a": {
+      "description": "MOSS photography variant n2a.",
+      "workflow": "templates/moss-n2a.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-n2b": {
+      "description": "MOSS photography variant n2b.",
+      "workflow": "templates/moss-n2b.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-n3a": {
+      "description": "MOSS photography variant n3a.",
+      "workflow": "templates/moss-n3a.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-n3b": {
+      "description": "MOSS photography variant n3b.",
+      "workflow": "templates/moss-n3b.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-probe-nsfw": {
+      "description": "MOSS photorealism probe.",
+      "workflow": "templates/moss-probe-nsfw.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-probe-sfw": {
+      "description": "MOSS text and layout probe.",
+      "workflow": "templates/moss-probe-sfw.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-t-A": {
+      "description": "MOSS film and skin texture variant.",
+      "workflow": "templates/moss-t-A.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-t-B": {
+      "description": "MOSS clean digital photography variant.",
+      "workflow": "templates/moss-t-B.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "moss-t-C": {
+      "description": "MOSS natural-light variant.",
+      "workflow": "templates/moss-t-C.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "4", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "5", "input": "text", "type": "string" },
+        "width": { "nodeId": "7", "input": "width", "type": "integer" },
+        "height": { "nodeId": "7", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "7", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "8", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "8", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "8", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "8", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "8", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "8", "input": "denoise", "type": "number" }
+      }
+    },
+    "wai-illustrious": {
+      "description": "WAI Illustrious SDXL workflow with the bundled LoRA stack.",
+      "workflow": "templates/wai-illustrious.api.json",
+      "inputs": {
+        "prompt": { "nodeId": "5", "input": "text", "type": "string", "required": true },
+        "negativePrompt": { "nodeId": "6", "input": "text", "type": "string" },
+        "width": { "nodeId": "10", "input": "width", "type": "integer" },
+        "height": { "nodeId": "10", "input": "height", "type": "integer" },
+        "batchSize": { "nodeId": "10", "input": "batch_size", "type": "integer" },
+        "seed": { "nodeId": "2", "input": "seed", "type": "integer" },
+        "steps": { "nodeId": "2", "input": "steps", "type": "integer" },
+        "cfg": { "nodeId": "2", "input": "cfg", "type": "number" },
+        "samplerName": { "nodeId": "2", "input": "sampler_name", "type": "string" },
+        "scheduler": { "nodeId": "2", "input": "scheduler", "type": "string" },
+        "denoise": { "nodeId": "2", "input": "denoise", "type": "number" }
+      }
+    }
+  }
+}

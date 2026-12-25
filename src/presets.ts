@@ -4,7 +4,7 @@ import { readProjectJson } from './files.js';
 import { parseApiWorkflow } from './workflow.js';
 import type { Workflow } from './types.js';
 
-const MANIFEST_PATH = '.pi/comfy-presets.json';
+const MANIFESTS = ['.comfy-handoff/presets.json', '.pi/comfy-presets.json'];
 const FORBIDDEN_NAMES = new Set(['__proto__', 'prototype', 'constructor']);
 const SAFE_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const INPUT_TYPES = new Set(['string', 'number', 'integer', 'boolean']);
@@ -95,23 +95,23 @@ function parseManifest(value: unknown): Manifest {
   return { version: 1, presets };
 }
 
-async function missingManifest(cwd: string): Promise<boolean> {
+async function missingManifest(cwd: string, path: string): Promise<boolean> {
   // readProjectJson uses realpath and rejects paths resolving outside cwd. If
-  // that fails with ENOENT, distinguish a missing file from a dangling .pi
+  // that fails with ENOENT, distinguish a missing file from a dangling directory
   // symlink or a dangling manifest symlink before treating it as no presets.
   const root = await realpath(cwd);
-  const piDirectory = resolve(root, '.pi');
+  const directory = resolve(root, path, '..');
   try {
-    const piStat = await lstat(piDirectory);
-    if (piStat.isSymbolicLink()) {
+    const stat = await lstat(directory);
+    if (stat.isSymbolicLink()) {
       try {
-        const realPiDirectory = await realpath(piDirectory);
-        const rel = relative(root, realPiDirectory);
+        const realDirectory = await realpath(directory);
+        const rel = relative(root, realDirectory);
         if (rel.startsWith('..') || isAbsolute(rel)) return false;
       } catch {
         return false;
       }
-    } else if (!piStat.isDirectory()) {
+    } else if (!stat.isDirectory()) {
       return false;
     }
   } catch (error) {
@@ -119,7 +119,7 @@ async function missingManifest(cwd: string): Promise<boolean> {
   }
 
   try {
-    await lstat(resolve(piDirectory, 'comfy-presets.json'));
+    await lstat(resolve(root, path));
     return false;
   } catch (error) {
     return isErrno(error, 'ENOENT');
@@ -127,15 +127,16 @@ async function missingManifest(cwd: string): Promise<boolean> {
 }
 
 async function loadManifest(cwd: string): Promise<Manifest> {
-  let raw: unknown;
-  try {
-    raw = await readProjectJson(cwd, MANIFEST_PATH);
-  } catch (error) {
-    if (isErrno(error, 'ENOENT') && await missingManifest(cwd)) return { version: 1, presets: Object.create(null) as Record<string, Preset> };
-    if (error instanceof SyntaxError) throw new Error(`${MANIFEST_PATH} contains invalid JSON`, { cause: error });
-    throw error;
+  for (const path of MANIFESTS) {
+    try {
+      return parseManifest(await readProjectJson(cwd, path));
+    } catch (error) {
+      if (isErrno(error, 'ENOENT') && await missingManifest(cwd, path)) continue;
+      if (error instanceof SyntaxError) throw new Error(`${path} contains invalid JSON`, { cause: error });
+      throw error;
+    }
   }
-  return parseManifest(raw);
+  return { version: 1, presets: Object.create(null) as Record<string, Preset> };
 }
 
 async function loadPresetWorkflow(cwd: string, name: string, preset: Preset) {

@@ -30,6 +30,8 @@ class Registry:
         if name == "comfy-status":
             self.busy_status = handler
             self.busy_policy = kwargs.get("busy_policy")
+        if name == "offload":
+            self.offload_command = handler
 
 
 class Manager(BaseHTTPRequestHandler):
@@ -41,7 +43,7 @@ class Manager(BaseHTTPRequestHandler):
             return self.send_error(401)
         host = self.server
         if self.path == "/comfy/object_info":
-            data = {"Fixture": {"input": {"required": {"prompt": ["STRING", {}]}},
+            data = {"Fixture": {"input": {"required": {"prompt": ["STRING", {}]}, "optional": {"seed": ["INT", {}]}},
                                 "output": ["IMAGE"], "output_node": True}}
         elif self.path == "/offload":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -50,8 +52,10 @@ class Manager(BaseHTTPRequestHandler):
             data = host.offload.copy()
         elif self.path.startswith("/offload?"):
             data = host.offload.copy()
-        elif self.path == "/offload/finish":
-            host.offload["state"] = "complete"
+        elif self.path in ("/offload/finish", "/offload/cancel") and self.command == "POST":
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            host.offload_controls.append((self.path, body))
+            host.offload["state"] = "cancelling" if self.path.endswith("/cancel") else "complete"
             data = host.offload.copy()
         elif self.path == "/generate":
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -67,9 +71,10 @@ class Manager(BaseHTTPRequestHandler):
             data = b"generated image"
         elif self.path == "/llama/models":
             # Model resolution probe: no resident models, so the client keeps COMFY_MODEL_ID.
-            data = {"object": "list", "data": []}
+            data = {"object": "list", "data": host.models}
         elif self.path == "/connect":
             op = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            host.connects.append(op)
             host.state["modelOperation"] = {"id": op["operationId"], "operation": "connect",
                                             "model": op["modelId"], "state": "complete"}
             data = {"operationId": op["operationId"]}
@@ -136,7 +141,8 @@ class PluginTest(unittest.TestCase):
         self.project = Path(tmp.name)
         self.host = host = ThreadingHTTPServer(("127.0.0.1", 0), Manager)
         host.state = {"state": "idle"}
-        host.controls = []
+        host.closing = Event()
+        host.controls, host.offload_controls, host.connects, host.models = [], [], [], []
         host.posts, host.unexpected, host.accepted = [], [], Event()
         self.addCleanup(host.server_close)
         Thread(target=host.serve_forever, daemon=True).start()
@@ -153,6 +159,21 @@ class PluginTest(unittest.TestCase):
         plugin.register(self.ctx)
         self.workflow = {"1": {"class_type": "Fixture", "inputs": {"prompt": "test"}}}
         (self.project / "test.json").write_text(json.dumps(self.workflow))
+
+    def test_readiness_diagnostics_and_repair(self):
+        self.host.state.update(managerPhase="llm_ready", inferenceRequests=0)
+        self.host.models = [{"id": "fixture", "status": "loaded"}]
+        def command(arg):
+            return json.loads(self.ctx.command(arg))
+        self.assertTrue(command("wait-ready 2")["ready"])
+        self.assertEqual(command("doctor")["comfyNodes"], 1)
+        self.assertEqual(command("repair")["action"], "none")
+        self.host.state.update(managerPhase="generation", state="running")
+        self.assertIn("busy", command("repair")["error"])
+        self.host.state.update(managerPhase="paused", state="recovery_required", id="broken")
+        self.assertEqual(command("repair")["id"], "broken")
+        self.assertEqual(self.host.controls, [("/recover", "broken")])
+        self.assertEqual(self.host.connects, [])
 
     def test_registration_and_commands(self):
         self.assertEqual(set(self.ctx.tools), {"comfy_generate", "comfy_workflow", "comfy_model", "vram_offload"})
@@ -213,6 +234,15 @@ class PluginTest(unittest.TestCase):
         self.assertTrue(result["model_restored"])
         self.assertEqual([tool["output"] for tool in result["results"]], calls)
 
+    def test_gateway_uses_shared_manager_commands(self):
+        source = SimpleNamespace(platform="telegram", user_id="42", chat_type="dm")
+        with patch.dict(os.environ, COMFY_GATEWAY_USERS="telegram:42"):
+            self.assertIn("idle", self.ctx.command("", platform="telegram", source=source))
+            self.assertIsNone(json.loads(self.ctx.offload_command("status", platform="telegram", source=source))["offload"])
+            self.host.state = {"state": "running", "id": "run"}
+            self.ctx.command("cancel run", platform="telegram", source=source)
+            self.assertEqual(self.host.controls, [("/cancel", "run")])
+
     def test_control_requires_matching_id_and_state(self):
         self.host.state = {"id": "job", "state": "running"}
         self.ctx.command("cancel other")
@@ -223,13 +253,85 @@ class PluginTest(unittest.TestCase):
         self.ctx.command("recover job")
         self.assertEqual(self.host.controls, [("/cancel", "job"), ("/recover", "job")])
 
+    def test_pending_and_forget_preserve_active_run_and_allow_stale_cleanup(self):
+        def require_recovery():
+            if self.host.accepted.wait(5):
+                self.host.state.update(state="recovery_required")
+
+        Thread(target=require_recovery, daemon=True).start()
+        generate = self.ctx.tools["comfy_generate"]["handler"]
+        run_id = json.loads(generate({"path": "test.json"}))["id"]
+
+        def command(args):
+            return json.loads(self.ctx.command(args))
+
+        self.assertEqual(command("pending")["pending"]["id"], run_id)
+        self.assertIn("does not match", command("forget other")["error"])
+        self.assertIn("still tracked", command("forget " + run_id)["error"])
+        self.assertEqual(command("pending")["pending"]["id"], run_id)
+
+        self.host.state = {"id": "newer-run", "state": "complete"}
+        self.assertEqual(command("forget " + run_id), {"forgotten": run_id, "scope": "local"})
+        self.assertIsNone(command("pending")["pending"])
+        self.assertEqual(self.host.controls, [])
+        self.assertEqual(len(self.host.posts), 1)
+
+    def test_offload_commands_use_lease_id_and_require_held_finish(self):
+        self.host.offload = {"id": "lease-1", "modelId": "fixture", "expiresAt": 9999999999999,
+                             "state": "offloaded", "mode": "running"}
+        self.host.state.update(offload=self.host.offload, managerPhase="offload")
+
+        def command(args):
+            return json.loads(self.ctx.offload_command(args))
+
+        self.assertEqual(command("status")["offload"]["id"], "lease-1")
+        self.assertIn("error", command("cancel other"))
+        self.assertIn("held lease", command("finish lease-1")["error"])
+        self.assertEqual(self.host.offload_controls, [])
+
+        self.assertEqual(command("cancel lease-1")["state"], "cancelling")
+        self.host.offload.update(state="offloaded", mode="held")
+        self.assertEqual(command("finish lease-1")["state"], "complete")
+        self.assertEqual(self.host.offload_controls, [
+            ("/offload/cancel", {"id": "lease-1"}),
+            ("/offload/finish", {"id": "lease-1", "requireHeld": True}),
+        ])
+        self.assertEqual(self.host.unexpected, [])
+
+    def test_switch_sends_explicit_model_even_with_a_resident_model(self):
+        self.host.models = [{"id": "resident", "status": "loaded"}]
+        result = json.loads(self.ctx.command("switch requested"))
+        self.assertEqual(result["modelOperation"]["model"], "requested")
+        self.assertEqual([op["modelId"] for op in self.host.connects], ["requested"])
+        self.assertEqual(self.host.unexpected, [])
+
+    def test_shared_preset_batch_is_one_request_with_distinct_seeds(self):
+        presets = self.project / ".comfy-handoff"
+        presets.mkdir()
+        self.workflow["1"]["inputs"]["seed"] = 1
+        (self.project / "test.json").write_text(json.dumps(self.workflow))
+        (presets / "presets.json").write_text(json.dumps({"version": 1, "presets": {
+            "fixture": {"workflow": "test.json", "inputs": {
+                "seed": {"nodeId": "1", "input": "seed", "type": "integer"}
+            }}
+        }}))
+        def finish():
+            if self.host.accepted.wait(5):
+                self.host.state.update(state="complete")
+        Thread(target=finish, daemon=True).start()
+        generate = self.ctx.tools["comfy_generate"]["handler"]
+        self.assertIn("error", json.loads(generate({"path": "test.json", "count": 2})))
+        result = json.loads(generate({"preset": "fixture", "count": 3, "inputs": {"seed": 12}}))
+        self.assertEqual(result["state"], "complete")
+        self.assertEqual(len(self.host.posts), 1)
+        self.assertEqual([w["1"]["inputs"]["seed"] for w in self.host.posts[0]["workflows"]], [12, 13, 14])
+
     def test_wait_until_gate_reopens(self):
         def finish():
             if self.host.accepted.wait(5):
                 self.host.state.update(state="complete", managerPhase="generation")
                 if self.host.closing.wait(5):
                     self.host.state.update(managerPhase="llm_ready")
-        self.host.closing = Event()
         Thread(target=finish, daemon=True).start()
         result = self.ctx.tools["comfy_generate"]["handler"]({"path": "test.json"})
         self.assertIn("llm_ready", result)

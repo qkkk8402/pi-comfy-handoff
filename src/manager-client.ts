@@ -65,9 +65,9 @@ export class ManagerClient {
     this.config.apiKey = apiKey;
   }
 
-  async status(operationId?: string): Promise<RunState> {
+  async status(operationId?: string, signal?: AbortSignal): Promise<RunState> {
     const query = operationId ? `?operationId=${encodeURIComponent(operationId)}` : '';
-    const value = await this.json(`/status${query}`);
+    const value = await this.json(`/status${query}`, { signal });
     if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.state !== 'string') {
       throw new Error('VRAM manager /status returned an invalid state');
     }
@@ -105,6 +105,10 @@ export class ManagerClient {
     return this.offloadRequest('/offload/finish', id, {});
   }
 
+  finishHeldOffload(id: string) {
+    return this.offloadRequest('/offload/finish', id, { requireHeld: true });
+  }
+
   cancelOffload(id: string) {
     return this.offloadRequest('/offload/cancel', id, {});
   }
@@ -121,8 +125,8 @@ export class ManagerClient {
     return await this.json('/recover', { method: 'POST', body: JSON.stringify(id ? { id } : {}) }) as RunState;
   }
 
-  async listModels(): Promise<Array<{ name: string; status: string }>> {
-    const value = await this.json('/llama/models');
+  async listModels(signal?: AbortSignal): Promise<Array<{ name: string; status: string }>> {
+    const value = await this.json('/llama/models', { signal });
     const data = Array.isArray(value) ? value : value?.models ?? value?.data;
     if (!Array.isArray(data)) throw new Error('VRAM manager returned no model catalog');
     return (data as Array<Record<string, unknown>>).flatMap(item => {
