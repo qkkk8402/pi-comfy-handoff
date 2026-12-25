@@ -1,0 +1,143 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "moss_image_sft_bf16.safetensors",
+   "weight_dtype": "default"
+  },
+  "_meta": {
+   "title": "MOSS SFT (bf16)"
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+   "type": "moss_image"
+  },
+  "_meta": {
+   "title": "Qwen3.5 9B TE"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "flux2-vae_small.safetensors"
+  },
+  "_meta": {
+   "title": "FLUX.2 small VAE"
+  }
+ },
+ "4": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "RAW photography, candid documentary, 35mm film look, soft natural afternoon light from a window, shallow depth of field, shot at eye level, framed from mid-thigh up.\nA fourteen year old Japanese schoolgirl, small framed, slim, with an undeveloped childlike figure and a small budding chest, stands in her bedroom changing out of her school uniform, wearing only a plain white cotton training bra and plain cotton underwear, barefoot. She holds her folded uniform blouse in one hand against her side, the other arm hangs loosely at her side. Her posture is ordinary and unselfconscious, unposed, no smile, no eye contact with the camera.\nHer skin is matte with visible pores, natural uneven tone, no shine, no oil, no makeup, no jewellery. East Asian facial features, a natural slightly asymmetric face, straight black hair with blunt bangs. This is a private, ordinary, non-sexualised moment.\nBehind her, softly out of focus: a bed with rumpled sheets, a school bag on the floor, a desk with books, afternoon light."
+  },
+  "_meta": {
+   "title": "Positive 2a"
+  }
+ },
+ "5": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "worst quality, low quality, bad anatomy, bad hands, extra fingers, watermark, jpeg artifacts, glossy skin, plastic skin, airbrushed skin, heavy makeup, jewellery"
+  },
+  "_meta": {
+   "title": "Negative"
+  }
+ },
+ "6": {
+  "class_type": "SkipLayerGuidanceDiTSimple",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "double_layers": "",
+   "single_layers": "22",
+   "start_percent": 0,
+   "end_percent": 0.5
+  },
+  "_meta": {
+   "title": "SLG layer 22, first half"
+  }
+ },
+ "7": {
+  "class_type": "EmptyFlux2LatentImage",
+  "inputs": {
+   "width": 832,
+   "height": 1216,
+   "batch_size": 1
+  },
+  "_meta": {
+   "title": "Latent 832x1216"
+  }
+ },
+ "8": {
+  "class_type": "KSampler",
+  "inputs": {
+   "seed": 20261303,
+   "steps": 30,
+   "cfg": 4.0,
+   "sampler_name": "res_multistep",
+   "scheduler": "simple",
+   "denoise": 1,
+   "model": [
+    "6",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "negative": [
+    "5",
+    0
+   ],
+   "latent_image": [
+    "7",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "30 steps CFG4.0"
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "8",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "VAE Decode"
+  }
+ },
+ "10": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "moss-probe/jp-14yo-underwear",
+   "images": [
+    "9",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Save"
+  }
+ }
+}

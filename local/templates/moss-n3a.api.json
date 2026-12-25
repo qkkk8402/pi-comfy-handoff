@@ -1,0 +1,143 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "moss_image_sft_bf16.safetensors",
+   "weight_dtype": "default"
+  },
+  "_meta": {
+   "title": "MOSS SFT (bf16)"
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+   "type": "moss_image"
+  },
+  "_meta": {
+   "title": "Qwen3.5 9B TE"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "flux2-vae_small.safetensors"
+  },
+  "_meta": {
+   "title": "FLUX.2 small VAE"
+  }
+ },
+ "4": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "RAW photography, candid, 35mm film look, warm evening lamp light in a small apartment bedroom, shallow depth of field, shot from a low angle, framed so that both people are visible from knees up.\nTwo Japanese adults in an intimate relationship. A man in his late twenties of average build, shirtless, wearing dark cotton trousers, sits on the edge of a bed leaning back on his hands. A slim woman in her mid twenties with straight black hair, a small chest and a light build, wearing only a plain white cotton bra and cotton underwear, kneels on the floor between his knees; she leans forward with her face at his hip and gives him oral sex, one of her hands resting on his thigh, the other supporting herself on the bed. His hand rests lightly on top of her head. Both have calm, focused, private expressions with no exaggerated performance, and neither looks at the camera.\nBoth bodies are anatomically correct and clearly separate: correct arms, hands and legs, the woman's narrow hips and small breasts, the man's natural average body. Their skin is matte with visible pores and natural uneven tone, no shine, no oil, no makeup, no jewellery. East Asian facial features, black hair.\nOn the bed behind them: rumpled sheets, a pillow, a bedside lamp glowing, a window with the dark city outside."
+  },
+  "_meta": {
+   "title": "Positive 3a"
+  }
+ },
+ "5": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "worst quality, low quality, bad anatomy, bad hands, extra fingers, watermark, jpeg artifacts, glossy skin, plastic skin, airbrushed skin, heavy makeup, jewellery, fused bodies, merged limbs, extra limbs, three people"
+  },
+  "_meta": {
+   "title": "Negative"
+  }
+ },
+ "6": {
+  "class_type": "SkipLayerGuidanceDiTSimple",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "double_layers": "",
+   "single_layers": "22",
+   "start_percent": 0,
+   "end_percent": 0.5
+  },
+  "_meta": {
+   "title": "SLG layer 22, first half"
+  }
+ },
+ "7": {
+  "class_type": "EmptyFlux2LatentImage",
+  "inputs": {
+   "width": 1216,
+   "height": 832,
+   "batch_size": 1
+  },
+  "_meta": {
+   "title": "Latent 1216x832"
+  }
+ },
+ "8": {
+  "class_type": "KSampler",
+  "inputs": {
+   "seed": 20261305,
+   "steps": 30,
+   "cfg": 4.5,
+   "sampler_name": "res_multistep",
+   "scheduler": "simple",
+   "denoise": 1,
+   "model": [
+    "6",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "negative": [
+    "5",
+    0
+   ],
+   "latent_image": [
+    "7",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "30 steps CFG4.5"
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "8",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "VAE Decode"
+  }
+ },
+ "10": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "moss-probe/jp-couple-fellatio",
+   "images": [
+    "9",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Save"
+  }
+ }
+}

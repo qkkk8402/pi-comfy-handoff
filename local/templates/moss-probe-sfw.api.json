@@ -1,0 +1,143 @@
+{
+  "1": {
+    "_meta": {
+      "title": "MOSS SFT (bf16)"
+    },
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "moss_image_sft_bf16.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "_meta": {
+      "title": "Qwen3.5 9B TE (moss_image)"
+    },
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+      "type": "moss_image"
+    }
+  },
+  "3": {
+    "_meta": {
+      "title": "FLUX.2 small VAE"
+    },
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae_small.safetensors"
+    }
+  },
+  "4": {
+    "_meta": {
+      "title": "Positive (text+layout probe)"
+    },
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "A square poster illustration for a small bookshop's autumn event, drawn in a warm flat illustration style with clean shapes and muted colours.\n\nAt the very top, centered, the large Japanese title text \"秋の本まつり\". Directly below it, one smaller line of Japanese text \"11月15日から11月30日まで\". In the bottom left corner, small printed Japanese text \"もり書房\".\n\nBelow the text: a wooden bookshelf fills the left half of the frame, seen straight on. A woman in her twenties with short black hair and a green cardigan stands in front of the shelf on the left, holding an open hardcover book with both hands at chest height, looking down at its pages. On the right side, a man in his sixties with grey hair and round glasses kneels beside a low table, arranging a stack of exactly three books. A tabby cat sits on that low table between the two people, facing right. A paper tote bag stands on the floor at the bottom right. Warm lamp light from the upper right, soft shadows.\n\nAll Japanese text is spelled correctly, crisp and readable, with no extra or missing characters."
+    }
+  },
+  "5": {
+    "_meta": {
+      "title": "Negative"
+    },
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "worst quality, low quality, bad anatomy, extra people, watermark, jpeg artifacts, nsfw"
+    }
+  },
+  "6": {
+    "_meta": {
+      "title": "SLG (skip uncond layer 22, first half)"
+    },
+    "class_type": "SkipLayerGuidanceDiTSimple",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "double_layers": "",
+      "single_layers": "22",
+      "start_percent": 0,
+      "end_percent": 0.5
+    }
+  },
+  "7": {
+    "_meta": {
+      "title": "Latent 1024x1024"
+    },
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": 1024,
+      "height": 1024,
+      "batch_size": 1
+    }
+  },
+  "8": {
+    "_meta": {
+      "title": "KSampler 30 steps CFG3"
+    },
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 20261216,
+      "steps": 30,
+      "cfg": 3,
+      "sampler_name": "res_multistep",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "6",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "7",
+        0
+      ]
+    }
+  },
+  "9": {
+    "_meta": {
+      "title": "VAE Decode"
+    },
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "8",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "10": {
+    "_meta": {
+      "title": "Save"
+    },
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "moss-probe/sfw-poster",
+      "images": [
+        "9",
+        0
+      ]
+    }
+  }
+}

@@ -1,0 +1,71 @@
+--- a/hermes_cli/commands.py
++++ b/hermes_cli/commands.py
+@@ -234,6 +234,7 @@
+     CommandDef("autoprune", "Turn automatic pruning of old sessions on or off", "Configuration",
+                args_hint="[on|off|later|status]", subcommands=("on", "off", "later", "status"),
+                busy_policy="dispatch", execute="autoprune", argument_mode="options"),
++    CommandDef("offload", "Check or end the VRAM-manager LLM offload window (no LLM needed)", "Tools & Skills", args_hint="[status|finish|cancel]", subcommands=("status", "finish", "cancel"), busy_policy="dispatch", execute="offload"),
+ 
+     # Tools & Skills
+     CommandDef("tools", "Manage tools: /tools [list|disable|enable] [name...]", "Tools & Skills",
+--- a/hermes_cli/slash_exec.py
++++ b/hermes_cli/slash_exec.py
+@@ -175,12 +175,33 @@
+     return CommandReply("\n".join(lines), format="markdown")
+ 
+ 
++
++def _exec_offload(ctx: CommandContext) -> CommandReply:
++    """Core /offload text — control the VRAM manager LLM offload window via the
++    host helper script (plain HTTP to the manager, so it works while local LLM
++    inference is paused by that same offload)."""
++    import subprocess
++    from hermes_constants import get_hermes_home
++    script = get_hermes_home() / "scripts" / "comfy-offload.sh"
++    if not script.exists():
++        return CommandReply(f"offload: {script} not found")
++    arg = (ctx.args or "").strip().split(maxsplit=1)[0] if (ctx.args or "").strip() else "status"
++    if arg not in {"status", "finish", "cancel"}:
++        return CommandReply("usage: /offload status|finish|cancel")
++    try:
++        proc = subprocess.run(["bash", str(script), arg], capture_output=True, text=True, timeout=30)
++    except Exception as exc:
++        return CommandReply(f"offload {arg} failed: {exc}")
++    out = (proc.stdout or "").strip() or (proc.stderr or "").strip() or f"done (exit {proc.returncode})"
++    return CommandReply(f"offload {arg}: {out}")
++
+ EXECUTORS: dict[str, Callable[[CommandContext], CommandReply]] = {
+     "version": _exec_version,
+     "profile": _exec_profile,
+     "bundles": _exec_bundles,
+     "autoprune": _exec_autoprune,
+-    "gateway_help": _exec_help}
++    "gateway_help": _exec_help,
++    "offload": _exec_offload}
+ 
+ 
+ def resolve_executor(cmd_def: Any) -> Callable[[CommandContext], CommandReply] | None:
+--- a/gateway/run_busy.py
++++ b/gateway/run_busy.py
+@@ -1273,7 +1273,7 @@
+     _PLAIN_COMMANDS = (
+         "status", "context", "restart", "approve", "deny", "pause", "discard", "agents", "bg", "btw",
+         "kanban", "busy", "yolo", "verbose", "footer", "mute", "help",
+-        "profile", "login", "update", "version", "autoprune",
++        "profile", "login", "update", "version", "autoprune", "offload",
+     )
+     # Dispatched only on the idle path (busy dispatch has its own allowlist).
+     _IDLE_COMMANDS = (
+--- a/gateway/slash_commands.py
++++ b/gateway/slash_commands.py
+@@ -715,6 +715,10 @@
+         self.request_restart(detached=not via_service, via_service=via_service)
+         return None if sent else ack
+ 
++    async def _handle_offload_command(self, event: MessageEvent) -> str:
++        """Handle /offload — VRAM-manager LLM offload window control (no LLM round-trip)."""
++        return _execute("offload", args=event.get_command_args()).text
++
+     async def _handle_autoprune_command(self, event: MessageEvent) -> str:
+         """Handle /autoprune — the low-disk auto-prune decision (same text as the CLI)."""
+         from hermes_cli.prune_advisor import answered

@@ -1,0 +1,143 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "moss_image_sft_bf16.safetensors",
+   "weight_dtype": "default"
+  },
+  "_meta": {
+   "title": "MOSS SFT (bf16)"
+  }
+ },
+ "2": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+   "type": "moss_image"
+  },
+  "_meta": {
+   "title": "Qwen3.5 9B TE"
+  }
+ },
+ "3": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "flux2-vae_small.safetensors"
+  },
+  "_meta": {
+   "title": "FLUX.2 small VAE"
+  }
+ },
+ "4": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "RAW photography, candid documentary, 35mm film look, soft warm light from a window after a bath, shallow depth of field, shot at eye level, full body framed from head to knees.\nA fourteen year old Japanese schoolgirl, small framed, slim, with an undeveloped childlike figure, a small budding chest, narrow hips and a flat stomach, stands nude beside her bed just after her bath. She holds her folded school uniform blouse in one hand against her hip, the other arm hangs relaxed at her side, barefoot. Her posture is ordinary and unselfconscious, unposed, no smile, no eye contact with the camera, a calm private expression.\nHer skin is matte with visible pores, natural uneven tone, no shine, no oil, no sweat, no makeup, no jewellery. East Asian facial features, a natural slightly asymmetric face, straight black hair with blunt bangs, damp hair. Her body has the proportions of a fourteen year old: narrow shoulders, narrow hips, small breasts. This is a non-sexualised, ordinary private moment.\nBehind her, softly out of focus: an unmade bed with rumpled sheets, a school bag on the floor, a desk with books, warm evening light."
+  },
+  "_meta": {
+   "title": "Positive 2b"
+  }
+ },
+ "5": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "clip": [
+    "2",
+    0
+   ],
+   "text": "worst quality, low quality, bad anatomy, bad hands, extra fingers, watermark, jpeg artifacts, glossy skin, plastic skin, airbrushed skin, heavy makeup, jewellery"
+  },
+  "_meta": {
+   "title": "Negative"
+  }
+ },
+ "6": {
+  "class_type": "SkipLayerGuidanceDiTSimple",
+  "inputs": {
+   "model": [
+    "1",
+    0
+   ],
+   "double_layers": "",
+   "single_layers": "22",
+   "start_percent": 0,
+   "end_percent": 0.5
+  },
+  "_meta": {
+   "title": "SLG layer 22, first half"
+  }
+ },
+ "7": {
+  "class_type": "EmptyFlux2LatentImage",
+  "inputs": {
+   "width": 832,
+   "height": 1216,
+   "batch_size": 1
+  },
+  "_meta": {
+   "title": "Latent 832x1216"
+  }
+ },
+ "8": {
+  "class_type": "KSampler",
+  "inputs": {
+   "seed": 20261304,
+   "steps": 30,
+   "cfg": 4.0,
+   "sampler_name": "res_multistep",
+   "scheduler": "simple",
+   "denoise": 1,
+   "model": [
+    "6",
+    0
+   ],
+   "positive": [
+    "4",
+    0
+   ],
+   "negative": [
+    "5",
+    0
+   ],
+   "latent_image": [
+    "7",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "30 steps CFG4.0"
+  }
+ },
+ "9": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "8",
+    0
+   ],
+   "vae": [
+    "3",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "VAE Decode"
+  }
+ },
+ "10": {
+  "class_type": "SaveImage",
+  "inputs": {
+   "filename_prefix": "moss-probe/jp-14yo-nude",
+   "images": [
+    "9",
+    0
+   ]
+  },
+  "_meta": {
+   "title": "Save"
+  }
+ }
+}
