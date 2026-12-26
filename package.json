@@ -1,9 +1,9 @@
 {
   "name": "pi-comfy-handoff",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Pi workflow editing and ComfyUI generation through a host VRAM manager",
+  "description": "Hermes-first ComfyUI generation and GPU handoff with Pi compatibility",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/qkkk8402/pi-comfy-handoff.git"
@@ -22,7 +22,9 @@
     "build": "tsc -p tsconfig.json",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",
-    "test:hermes": "npm run build && python3 -B tests/hermes_plugin_test.py",
+    "test:hermes": "npm run build && python3 -B tests/hermes_commands_test.py && python3 -B tests/hermes_plugin_test.py",
+    "handoff": "node dist/src/hermes.js",
+    "models": "node dist/src/models-cli.js",
     "manager": "node dist/src/manager.js"
   },
   "peerDependencies": {

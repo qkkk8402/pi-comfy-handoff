@@ -12,6 +12,7 @@ export interface RunState {
   model?: string;
   promptId?: string;
   completed: GenerationResult[];
+  totalWorkflows?: number;
   error?: string;
   /** Persisted guard shared with manager inference recovery for this run/handoff. */
   strataRecoveryAttempted?: boolean;
@@ -38,7 +39,7 @@ export class Runner {
   private writes: Promise<void> = Promise.resolve();
   private readonly journalPath: string;
   private observedSignature = '';
-  constructor(private readonly config: HostConfig & { llmBackend?: 'llama.cpp' | 'strata' }, private readonly adapters: { llama: LlamaAdapter; comfy: ComfyAdapter; waitForVramRelease?: (minFreeMiB?: number) => Promise<void>; onState?: (state: RunnerStateObservation) => void }) {
+  constructor(private readonly config: HostConfig & { llmBackend?: 'llama.cpp' | 'strata' }, private readonly adapters: { llama: LlamaAdapter; comfy: ComfyAdapter; isStrataModel?: (name: string) => boolean; waitForVramRelease?: (minFreeMiB?: number) => Promise<void>; onState?: (state: RunnerStateObservation) => void }) {
     this.journalPath = join(config.stateDir, 'runner-state.json');
   }
 
@@ -112,10 +113,20 @@ export class Runner {
       };
       this.current = journal; this.cancelRequested = false; this.confirmedCancellations.clear();
       await this.persist(journal);
-      await options.onAccepted?.(this.publicState(journal));
+      // No model or queue mutation yet. A busy external queue or a drain
+      // timeout must not trigger free() or strand a resident LLM in recovery.
       try {
+        await options.onAccepted?.(this.publicState(journal));
         await this.ensureComfyIdle();
         if (options.signal?.aborted || this.cancelRequested) throw new CancelRequested();
+      } catch (error) {
+        journal.state = error instanceof CancelRequested ? 'cancelled' : 'failed';
+        journal.phase = journal.state;
+        if (journal.state === 'failed') journal.error = message(error);
+        await this.persist(journal);
+        return this.publicState(journal);
+      }
+      try {
         if (target.status === 'loaded') {
           journal.phase = 'unloading_llm'; await this.persist(journal);
           await this.adapters.llama.unload(target.name);
@@ -267,7 +278,7 @@ export class Runner {
             try {
               await this.adapters.llama.load(model.name);
             } catch (error) {
-              if (this.config.llmBackend !== 'strata' || state.strataRecoveryAttempted || !isStrataLoadFailure(error)) throw error;
+              if (!(this.adapters.isStrataModel?.(model.name) ?? (this.config.llmBackend === 'strata')) || state.strataRecoveryAttempted || !isStrataLoadFailure(error)) throw error;
               // A confirmed Strata engine death on explicit load gets one unload/load cycle.
               // Never replay any inference request or workflow here.
               state.strataRecoveryAttempted = true;
@@ -358,7 +369,7 @@ export class Runner {
       try { this.adapters.onState?.(observation); } catch { /* observers must not affect generation */ }
     }
   }
-  private publicState(state: Journal): RunState { const { id, phase, state: status, model, promptId, completed, error, strataRecoveryAttempted, updatedAt } = state; return { id, phase, state: status, model, promptId, completed: structuredClone(completed), error, ...(strataRecoveryAttempted ? { strataRecoveryAttempted } : {}), updatedAt }; }
+  private publicState(state: Journal): RunState { const { id, phase, state: status, model, promptId, completed, error, strataRecoveryAttempted, updatedAt } = state; return { id, phase, state: status, model, promptId, totalWorkflows: state.workflows.length, completed: structuredClone(completed), error, ...(strataRecoveryAttempted ? { strataRecoveryAttempted } : {}), updatedAt }; }
 }
 class CancelRequested extends Error {}
 function isAbort(error: unknown, signal?: AbortSignal): boolean { return signal?.aborted === true || (error instanceof Error && error.name === 'AbortError'); }

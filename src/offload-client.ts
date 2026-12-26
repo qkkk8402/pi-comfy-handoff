@@ -111,6 +111,7 @@ export async function runOffload(
   }
 
   let started = false;
+  let holdAttempted = false;
   let holdLease = false;
   let resumeIndex = 0;
   let running: Promise<ToolResult> | undefined;
@@ -123,6 +124,12 @@ export async function runOffload(
       throw new Error('duration_seconds must be a positive integer');
     }
     if (!Check(offloadParameters, args)) throw new Error('Invalid VRAM offload arguments');
+    if (!args.resume && args.resume_from !== undefined) {
+      throw new Error('resume_from requires resume');
+    }
+    if (args.resume && (startIndex >= tools.length || !Number.isSafeInteger(startIndex))) {
+      throw new Error('Resuming requires a nonempty tool batch and a resume_from index within that batch');
+    }
     for (const tool of tools) {
       const name = tool.name.trim().toLowerCase();
       if (!name || name === 'vram_offload' || name.startsWith('comfy_')) {
@@ -133,21 +140,18 @@ export async function runOffload(
     await hooks.validate(tools.slice(startIndex));
     signal?.throwIfAborted();
     if (args.resume) {
-      // The lease was created by an earlier call; the manager state machine owns
-      // its expiry, so a lost or already-restored lease is a hard resume failure.
       let lease: OffloadState;
-      try { lease = await manager.offloadStatus(id, signal); }
+      try { lease = await manager.resumeOffload(id); }
       catch (cause) {
         if (cause instanceof ManagerHttpError && cause.status === 404)
           throw new Error(`Offload lease '${id}' no longer exists; start a new offload`);
         throw cause;
       }
-      if (lease.state !== 'offloaded' && lease.state !== 'preparing') {
-        // Someone already finished or cancelled the lease; no restore is owed.
-        throw new Error(`Cannot resume offload '${id}': state is '${lease.state}'`);
+      if (lease.state !== 'offloaded' || lease.mode !== 'running') {
+        throw new Error(`Cannot resume offload '${id}': manager did not confirm the resume`);
       }
       state = lease;
-      // The restore obligation starts once a live lease is confirmed.
+      // Only the owner of the successful resume transition may restore the lease.
       started = true;
     } else {
       progress('Preparing VRAM offload');
@@ -198,7 +202,6 @@ export async function runOffload(
             const leaseLeft = state?.state === 'offloaded' &&
               (state?.remainingMs === undefined || state.remainingMs > resumableLeaseMs);
             if (args.hold_on_error && hasMore && leaseLeft && !signal?.aborted) {
-              holdLease = true;
               resumeIndex = index + 1;
             }
             break;
@@ -207,6 +210,25 @@ export async function runOffload(
           clearTimeout(deadline);
           monitor.abort();
         }
+      }
+      if (resumeIndex > 0 && !signal?.aborted) {
+        // The hold may have succeeded even if its response is lost. A resumed
+        // caller can now own restoration, so leave uncertain holds to expiry.
+        holdAttempted = true;
+        try {
+          state = await manager.holdOffload(id);
+        } catch (cause) {
+          // An explicit refusal permits cleanup. A conflict can mean another
+          // caller already changed the lease, so leave its ownership alone.
+          if (cause instanceof ManagerHttpError && cause.status < 500 && cause.status !== 409) {
+            holdAttempted = false;
+          }
+          throw cause;
+        }
+        if (state.state !== 'offloaded' || state.mode !== 'held') {
+          throw new Error(`Cannot hold offload '${id}': manager did not confirm the hold`);
+        }
+        holdLease = true;
       }
       if (!interrupted && (tools.length === 0 || args.reload_on_complete === false) && state.state === 'offloaded') {
         await waitForChange('offloaded', signal);
@@ -222,7 +244,7 @@ export async function runOffload(
 
   cancellationReason ??= state?.cancellationReason;
   if (running) toolController.abort();
-  if (started && !holdLease && (!state || !terminal(state))) {
+  if (started && !holdAttempted && (!state || !terminal(state))) {
     progress('Restoring the model');
     try {
       if ((signal?.aborted || running) && state?.state !== 'cancelling' && state?.state !== 'restoring') {

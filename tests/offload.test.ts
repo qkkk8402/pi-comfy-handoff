@@ -36,6 +36,12 @@ test('offload restart preserves its lease, applies expiry grace, and restores af
   try {
     const active = await offload.start('lease', 'model', 600);
     assert.equal(active.state, 'offloaded');
+    assert.equal(offload.finishHeld('lease'), undefined);
+    await offload.changeMode('lease', 'held');
+    const resume = offload.changeMode('lease', 'running');
+    assert.ok(resume);
+    assert.equal(offload.finishHeld('lease'), undefined);
+    await resume;
     await restart();
     assert.deepEqual(offload.get('lease'), active);
     assert.equal(restores, 0);

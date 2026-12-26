@@ -12,7 +12,11 @@ import time
 from uuid import uuid4
 
 _CLIENT = Path(__file__).resolve().parents[2] / "dist/src/hermes.js"
-_USAGE = "/comfy status | connect | resume | cancel <id> | recover <id>"
+_USAGE = ("/comfy status [--json] | connect | resume [id] | cancel <id> | recover <id> | "
+          "pending | forget <id> | wait-ready [seconds] | repair | models | switch <model> | doctor")
+_OFFLOAD_USAGE = "/offload status | finish <id> | cancel <id>"
+_DENIED = ("Gateway access denied. Run /whoami and ask the operator to check "
+           "COMFY_GATEWAY_USERS and COMFY_GATEWAY_CHATS, or run locally.")
 _LOCAL = {"cli", "tui", "local", "desktop"}
 
 
@@ -57,7 +61,7 @@ def _run(command, args=None):
     message = json.loads(lines[-1]) if lines else {}
     if "error" in message:
         return _json(message)
-    if child.returncode or "result" not in message:
+    if (child.returncode and command != ["doctor"]) or "result" not in message:
         return _json({"error": "Comfy client exited without a result. Check /comfy status."})
     result = message["result"]
     if isinstance(result, dict) and result.get("state") == "recovery_required":
@@ -265,18 +269,127 @@ def _handler(name):
     return call
 
 
-def _command(raw_args="", *, platform="cli"):
-    if platform not in _LOCAL:
-        return "Comfy handoff commands are available locally only."
+def _format_status(output):
+    status = json.loads(output)
+    if not isinstance(status, dict) or "state" not in status:
+        return output
+    manager_phase = status.get("managerPhase", "unknown")
+    lines = [f"ComfyUI handoff · {status['state']}",
+             f"Manager: {manager_phase} · phase: {status.get('phase', 'unknown')}"]
+    offload = status.get("offload") or {}
+    operation = status.get("modelOperation") or {}
+    model = operation.get("model") or offload.get("modelId") or status.get("model")
+    if model:
+        lines.append(f"Model: {model}")
+    count = status.get("inferenceRequests")
+    if isinstance(count, int):
+        lines.append(f"In-flight inference: {count}")
+    vram = status.get("vram") or {}
+    if all(isinstance(vram.get(key), (float, int)) for key in ("usedMiB", "totalMiB")):
+        lines.append(f"VRAM: {vram['usedMiB']:.0f} / {vram['totalMiB']:.0f} MiB")
+    run_id = status.get("id")
+    if run_id:
+        lines.append(f"Run: {run_id}")
+    if status.get("completed") or status.get("totalWorkflows"):
+        total = status.get("totalWorkflows")
+        lines.append(f"Completed workflows: {len(status.get('completed') or [])}" + (f" / {total}" if total else ""))
+    if status.get("waitingInference"):
+        lines.append(f"Waiting inference: {status['waitingInference']}")
+    if status.get("error"):
+        lines.append(f"Generation error: {status['error']}")
+    if operation:
+        lines.append(f"Model operation: {operation.get('operation', 'unknown')} ({operation.get('state', 'unknown')})")
+        if operation.get("error"):
+            lines.append(f"Model error: {operation['error']}")
+    if offload.get("id") and offload.get("state") != "complete":
+        lines.extend(_offload_lines(offload))
+    if offload.get("state") == "recovery_required" and offload.get("id"):
+        lines.append(f"Recover with /comfy recover {offload['id']}")
+    elif status["state"] == "recovery_required" and run_id:
+        lines.append(f"Recover with /comfy recover {run_id}, then run /comfy resume.")
+    elif status["state"] == "running" and run_id:
+        lines.append(f"Cancel with /comfy-cancel {run_id}.")
+    return "\n".join(lines)
+
+
+def _offload_lines(offload):
+    label = f"Offload: {offload.get('state', 'unknown')}"
+    if offload.get("mode"):
+        label += f" ({offload['mode']})"
+    lines = [label]
+    if offload.get("id"):
+        lines.append(f"Lease: {offload['id']}")
+    if offload.get("error"):
+        lines.append(f"Offload error: {offload['error']}")
+    return lines
+
+
+def _allowed(platform, source):
+    """Hermes checks its slash policy first. Only trust sender IDs from SessionSource."""
+    origin = getattr(source, "platform", None)
+    origin = getattr(origin, "value", origin)
+    if origin is not None and origin != platform:
+        return False
+    if platform in _LOCAL:
+        return True
+    if not platform or getattr(source, "is_bot", False):
+        return False
+
+    def listed(key, identifier):
+        if identifier is None or not str(identifier).strip():
+            return False
+        entries = {item.strip() for item in os.environ.get(key, "").split(",")}
+        return f"{platform}:{identifier}" in entries
+
+    if not listed("COMFY_GATEWAY_USERS", getattr(source, "user_id", None)):
+        return False
+    kind = getattr(source, "chat_type", None)
+    if kind in {"dm", "direct", "private"}:
+        return True
+    return kind in {"group", "channel", "thread"} and listed(
+        "COMFY_GATEWAY_CHATS", getattr(source, "chat_id", None))
+
+
+def _command(raw_args="", *, platform="cli", source=None):
+    if not _allowed(platform, source):
+        return _DENIED
     parts = raw_args.split() or ["status"]
-    if (len(parts) == 1 and parts[0] in ("status", "resume", "connect")) or (
-            len(parts) == 2 and parts[0] in ("cancel", "recover")):
+    command = parts[0]
+    if command == "status":
+        return _status(" ".join(parts[1:]), platform=platform, source=source)
+    if ((len(parts) == 1 and command in {"connect", "pending", "repair", "models", "doctor"})
+            or (len(parts) == 2 and command in {"cancel", "recover", "forget", "switch"})
+            or (len(parts) <= 2 and command in {"resume", "wait-ready"})):
         return _invoke(parts)
     return _USAGE
 
 
-def _status(raw_args="", *, platform="cli"):
-    return _command("status", platform=platform)
+def _status(raw_args="", *, platform="cli", source=None):
+    if not _allowed(platform, source):
+        return _DENIED
+    parts = raw_args.split()
+    if parts and parts != ["--json"]:
+        return "/comfy status [--json]"
+    output = _invoke(["status"])
+    return output if parts else _format_status(output)
+
+
+def _cancel_command(raw_args="", *, platform="cli", source=None):
+    if not _allowed(platform, source):
+        return _DENIED
+    ids = raw_args.split()
+    if len(ids) != 1:
+        return "/comfy-cancel <id>"
+    return _invoke(["cancel", ids[0]])
+
+
+def _offload_command(raw_args="", *, platform="cli", source=None):
+    if not _allowed(platform, source):
+        return _DENIED
+    parts = raw_args.split() or ["status"]
+    if parts == ["status"] or (len(parts) == 2 and parts[0] in {"finish", "cancel"}):
+        return _invoke(["offload", *parts])
+    return _OFFLOAD_USAGE
 
 
 def register(ctx):
@@ -291,4 +404,9 @@ def register(ctx):
                          description="Control ComfyUI handoff and resume downloads")
     # Hermes applies busy_policy to the entire command, including all subcommands.
     ctx.register_command("comfy-status", handler=_status, busy_policy="dispatch",
-                         description="Check VRAM manager status during a running turn")
+                         args_hint="[--json]", description="Check VRAM manager status during a running turn")
+    ctx.register_command("comfy-cancel", handler=_cancel_command, busy_policy="dispatch",
+                         args_hint="<id>", description="Request generation cancellation during a running turn")
+    ctx.register_command("offload", handler=_offload_command, busy_policy="dispatch",
+                         args_hint=_OFFLOAD_USAGE.removeprefix("/offload "),
+                         description="Check or end a VRAM offload without an LLM")

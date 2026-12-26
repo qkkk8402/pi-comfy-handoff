@@ -1,0 +1,41 @@
+name: Test
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22.x, 26.x]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - name: Check automation and workflow syntax
+        run: |
+          mkdir -p work/tmp
+          echo "TMPDIR=$PWD/work/tmp" >> "$GITHUB_ENV"
+          for script in automation/*.sh; do bash -n "$script"; done
+          python3 -B - <<'PY'
+          import ast, json
+          from pathlib import Path
+          for path in Path("automation").glob("*.py"):
+              ast.parse(path.read_text(), filename=str(path))
+          for path in Path("templates").glob("*.json"):
+              json.loads(path.read_text())
+          PY
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - run: npm run test:hermes

@@ -6,7 +6,10 @@ import type { OffloadStatus } from './offload.js';
 import type { Workflow } from './types.js';
 
 export interface OutputRef { nodeId: string; filename: string; subfolder: string; type: string }
-export interface OffloadState extends OffloadStatus { remainingMs?: number }
+export interface OffloadState extends Omit<OffloadStatus, 'mode'> {
+  mode?: OffloadStatus['mode'];
+  remainingMs?: number;
+}
 export interface RunState {
   offload?: OffloadState;
   id?: string;
@@ -62,9 +65,9 @@ export class ManagerClient {
     this.config.apiKey = apiKey;
   }
 
-  async status(operationId?: string): Promise<RunState> {
+  async status(operationId?: string, signal?: AbortSignal): Promise<RunState> {
     const query = operationId ? `?operationId=${encodeURIComponent(operationId)}` : '';
-    const value = await this.json(`/status${query}`);
+    const value = await this.json(`/status${query}`, { signal });
     if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.state !== 'string') {
       throw new Error('VRAM manager /status returned an invalid state');
     }
@@ -75,6 +78,7 @@ export class ManagerClient {
     const value = await this.json(path, body ? { method: 'POST', body: JSON.stringify({ id, ...body }) } : { signal });
     if (value?.id !== id || typeof value.modelId !== 'string' || !Number.isFinite(value.expiresAt) ||
         (value.remainingMs !== undefined && !Number.isFinite(value.remainingMs)) ||
+        (value.mode !== undefined && value.mode !== 'running' && value.mode !== 'held') ||
         !['preparing', 'offloaded', 'cancelling', 'restoring', 'complete', 'recovery_required'].includes(value.state)) {
       throw new Error('Invalid or mismatched offload response');
     }
@@ -89,8 +93,20 @@ export class ManagerClient {
     return this.offloadRequest(`/offload?id=${encodeURIComponent(id)}`, id, undefined, signal);
   }
 
+  holdOffload(id: string) {
+    return this.offloadRequest('/offload/hold', id, {});
+  }
+
+  resumeOffload(id: string) {
+    return this.offloadRequest('/offload/resume', id, {});
+  }
+
   finishOffload(id: string) {
     return this.offloadRequest('/offload/finish', id, {});
+  }
+
+  finishHeldOffload(id: string) {
+    return this.offloadRequest('/offload/finish', id, { requireHeld: true });
   }
 
   cancelOffload(id: string) {
@@ -109,16 +125,18 @@ export class ManagerClient {
     return await this.json('/recover', { method: 'POST', body: JSON.stringify(id ? { id } : {}) }) as RunState;
   }
 
-  async listModels(): Promise<Array<{ name: string; status: string }>> {
-    const value = await this.json('/llama/models');
-    const data = Array.isArray(value?.data) ? value.data : [];
+  async listModels(signal?: AbortSignal): Promise<Array<{ name: string; status: string }>> {
+    const value = await this.json('/llama/models', { signal });
+    const data = Array.isArray(value) ? value : value?.models ?? value?.data;
+    if (!Array.isArray(data)) throw new Error('VRAM manager returned no model catalog');
     return (data as Array<Record<string, unknown>>).flatMap(item => {
-      if (typeof item?.name !== 'string') return [];
+      const name = typeof item?.name === 'string' ? item.name : item?.id;
+      if (typeof name !== 'string') return [];
       // llama-server reports status either as a string or as { value: 'loaded' }.
       const status = typeof item.status === 'string' ? item.status
         : typeof (item.status as Record<string, unknown> | undefined)?.value === 'string'
           ? String((item.status as Record<string, unknown>).value) : 'unknown';
-      return [{ name: item.name, status }];
+      return [{ name, status }];
     });
   }
 

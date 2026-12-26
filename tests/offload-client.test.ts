@@ -245,8 +245,10 @@ test('stop_on_error controls whether the rest of a batch runs before restoration
 });
 
 test('a failed mid-plan tool holds the lease and reports the resume point', async () => {
-  const { client, requests } = createManager((_state, operation) =>
-    operation === 'POST /offload/finish' ? 'complete' : 'offloaded');
+  const { client, requests } = createManager((state, operation) => {
+    state.mode = operation === 'POST /offload/hold' ? 'held' : 'running';
+    return 'offloaded';
+  });
   const result = JSON.parse(await runOffload(client, 'model', {
     duration_seconds: 3600, hold_on_error: true,
     tools: [{ name: 'first', arguments: {} }, { name: 'next', arguments: {} }],
@@ -254,17 +256,19 @@ test('a failed mid-plan tool holds the lease and reports the resume point', asyn
     validate: async () => {},
     execute: async name => ({ isError: name === 'first', output: name }),
   }));
-  assert.ok(requests.includes('POST /offload'));
+  assert.deepEqual(requests, ['POST /offload', 'GET /offload', 'POST /offload/hold']);
+  assert.equal(result.mode, 'held');
   assert.equal(result.resumable, true);
   assert.equal(result.resume, result.id);
   assert.equal(result.next_tool_index, 1);
   assert.equal(result.model_restored, false);
-  assert.ok(!requests.some(request => request === 'POST /offload/finish'));
 });
 
 test('resume skips completed tools and finishes normally', async () => {
-  const { client, requests } = createManager((_state, operation) =>
-    operation === 'POST /offload/finish' ? 'complete' : 'offloaded');
+  const { client, requests } = createManager((state, operation) => {
+    state.mode = 'running';
+    return operation === 'POST /offload/finish' ? 'complete' : 'offloaded';
+  });
   const executed: string[] = [];
   const result = JSON.parse(await runOffload(client, 'stale', {
     duration_seconds: 60, resume: 'lease1', resume_from: 1,
@@ -277,14 +281,14 @@ test('resume skips completed tools and finishes normally', async () => {
   assert.deepEqual(executed, ['next']);
   assert.equal(result.model_restored, true);
   assert.deepEqual(requests, [
-    'GET /offload', 'GET /offload', 'POST /offload/finish',
+    'POST /offload/resume', 'GET /offload', 'POST /offload/finish',
   ]);
 });
 
 test('resume fails cleanly when the lease is gone', async () => {
   const { client } = createManager(() => { throw new ManagerHttpError(404, 'gone'); });
   const result = JSON.parse(await runOffload(client, '', {
-    duration_seconds: 60, resume: 'lease1', resume_from: 1,
+    duration_seconds: 60, resume: 'lease1', resume_from: 0,
     tools: [{ name: 'next', arguments: {} }],
   }, { validate: async () => {}, execute: async () => assert.fail('must not run') }));
   assert.equal(result.state, 'failed');
@@ -306,3 +310,75 @@ test('invalid resumed tools fail before taking over the lease', async () => {
   assert.equal(result.error, 'Invalid arguments for next');
   assert.deepEqual(requests, []);
 });
+
+test('a conflicting or uncertain resume never retries or cleans up another owner’s lease', async () => {
+  for (const failure of [new ManagerHttpError(409, 'already running'), new TypeError('connection lost')]) {
+    const { client, requests } = createManager(() => { throw failure; });
+    const result = JSON.parse(await runOffload(client, 'model', {
+      duration_seconds: 120, resume: 'lease1', tools: [{ name: 'next', arguments: {} }],
+    }, {
+      validate: async () => {},
+      execute: async () => assert.fail('must not run'),
+    }));
+    assert.equal(result.state, 'failed');
+    assert.deepEqual(requests, ['POST /offload/resume']);
+  }
+});
+
+test('a lost hold response never retries or restores a potentially resumed lease', async () => {
+  const { client, requests } = createManager((state, operation) => {
+    if (operation === 'POST /offload/hold') {
+      state.mode = 'held';
+      throw new TypeError('connection lost');
+    }
+    return 'offloaded';
+  });
+  const result = JSON.parse(await runOffload(client, 'model', {
+    duration_seconds: 120, hold_on_error: true,
+    tools: [{ name: 'first', arguments: {} }, { name: 'next', arguments: {} }],
+  }, {
+    validate: async () => {},
+    execute: async name => ({ isError: name === 'first', output: name }),
+  }));
+  assert.equal(result.resumable, undefined);
+  assert.match(result.error, /connection lost/);
+  assert.deepEqual(requests, ['POST /offload', 'GET /offload', 'POST /offload/hold']);
+});
+
+test('invalid resume indices and empty resume batches never reach the manager', async () => {
+  const tool = { name: 'next', arguments: {} };
+  for (const args of [
+    { resume_from: 0, tools: [tool] },
+    { resume: 'lease1' },
+    { resume: 'lease1', tools: [] },
+    { resume: 'lease1', resume_from: 1, tools: [tool] },
+  ]) {
+    const { client, requests } = createManager(() => 'offloaded');
+    const result = JSON.parse(await runOffload(client, 'model', { duration_seconds: 120, ...args }, {
+      validate: async () => assert.fail('invalid resume reached validation'),
+      execute: async () => assert.fail('must not run'),
+    }));
+    assert.equal(result.state, 'failed');
+    assert.match(result.error, /resume/);
+    assert.deepEqual(requests, []);
+  }
+});
+
+for (const [status, reason] of [[404, 'route unavailable'], [422, 'insufficient time remaining']] as const) {
+  test(`a refused hold restores the model (${reason})`, async () => {
+    const { client, requests } = createManager((_state, operation) => {
+      if (operation === 'POST /offload/hold') throw new ManagerHttpError(status, reason);
+      return operation === 'POST /offload/finish' ? 'complete' : 'offloaded';
+    });
+    const result = JSON.parse(await runOffload(client, 'model', {
+      duration_seconds: 120, hold_on_error: true,
+      tools: [{ name: 'first', arguments: {} }, { name: 'next', arguments: {} }],
+    }, {
+      validate: async () => {},
+      execute: async name => ({ isError: name === 'first', output: name }),
+    }));
+    assert.equal(result.model_restored, true);
+    assert.equal(result.resumable, undefined);
+    assert.deepEqual(requests, ['POST /offload', 'GET /offload', 'POST /offload/hold', 'POST /offload/finish']);
+  });
+}

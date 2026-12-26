@@ -62,6 +62,7 @@ export function createClientTools(options: ClientToolsOptions): ClientToolDefini
     path: Type.Optional(Type.String()),
     paths: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 32 })),
     preset: Type.Optional(Type.String()),
+    count: Type.Optional(Type.Integer({ minimum: 1, maximum: 8, description: 'Preset only. Increment inputs.seed for each workflow, or choose a random initial seed.' })),
     inputs: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     ...(options.preview === false ? {} : { preview: Type.Optional(Type.Boolean({ description: 'Attach one saved image up to 1 MiB.' })) }),
   });
@@ -163,15 +164,26 @@ export function createClientTools(options: ClientToolsOptions): ClientToolDefini
       if (hasPath && (!args.path || !args.path.trim())) throw new Error('path must be a non-empty workflow path');
       if (hasPaths && (!args.paths?.length || args.paths.length > 32)) throw new Error('paths must contain between 1 and 32 workflow paths');
       if (hasPreset && (!args.preset || !args.preset.trim())) throw new Error('preset must be a non-empty name');
+      const count = args.count ?? 1;
+      if (args.count !== undefined && (!hasPreset || !Number.isInteger(count) || count < 1 || count > 8)) {
+        throw new Error('count requires a preset and must be between 1 and 8');
+      }
       const local = await manager.readLocalRun<LocalRun>();
       if (local) throw new Error(`前回の生成 ${local.id} が未解決です。${resumeHint}`);
       const info = await comfy.objectInfo();
       const workflows: Workflow[] = [];
       if (hasPreset) {
-        const workflow = await prepareComfyPreset(ctx.cwd, args.preset!, args.inputs ?? {});
-        const checked = validateApiWorkflow(workflow, info);
-        if (!checked.valid) throw new Error(`preset ${args.preset}: ${JSON.stringify(checked.errors)}`);
-        workflows.push(workflow as Workflow);
+        const seed = args.inputs?.seed ?? Math.floor(Math.random() * 1_000_000_000);
+        if (count > 1 && (typeof seed !== 'number' || !Number.isSafeInteger(seed) || !Number.isSafeInteger(seed + (count - 1)))) {
+          throw new Error('Batch generation requires a safe integer seed');
+        }
+        for (let i = 0; i < count; i++) {
+          const inputs = count > 1 ? { ...args.inputs, seed: Number(seed) + i } : args.inputs ?? {};
+          const workflow = await prepareComfyPreset(ctx.cwd, args.preset!, inputs);
+          const checked = validateApiWorkflow(workflow, info);
+          if (!checked.valid) throw new Error(`preset ${args.preset}: ${JSON.stringify(checked.errors)}`);
+          workflows.push(workflow);
+        }
       } else {
         for (const path of args.paths ?? [args.path!]) {
           let workflow: unknown;

@@ -1,0 +1,143 @@
+{
+  "1": {
+    "_meta": {
+      "title": "MOSS SFT (bf16)"
+    },
+    "class_type": "UNETLoader",
+    "inputs": {
+      "unet_name": "moss_image_sft_bf16.safetensors",
+      "weight_dtype": "default"
+    }
+  },
+  "2": {
+    "_meta": {
+      "title": "Qwen3.5 9B TE (moss_image)"
+    },
+    "class_type": "CLIPLoader",
+    "inputs": {
+      "clip_name": "qwen3.5_9b_int8_convrot.safetensors",
+      "type": "moss_image"
+    }
+  },
+  "3": {
+    "_meta": {
+      "title": "FLUX.2 small VAE"
+    },
+    "class_type": "VAELoader",
+    "inputs": {
+      "vae_name": "flux2-vae_small.safetensors"
+    }
+  },
+  "4": {
+    "_meta": {
+      "title": "Positive (photoreal NSFW probe)"
+    },
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "RAW photography, candid, 35mm film look, natural morning light from a window, shallow depth of field, shot at eye level, framed from mid-thigh up.\n\nAn adult woman in her early twenties, slim with a small chest, stands in a quiet bedroom doorway in the middle of changing clothes, wearing only a white cotton bra and white cotton underwear, with one thin bra strap slipped down off her left shoulder. She holds an unbuttoned men's dress shirt against her thigh in her left hand. Her right hand lifts her hair away from her neck. She is not looking at the camera; she looks down the hallway with a calm, unposed expression, no smile.\n\nHer skin is matte with visible pores, light uneven tone and faint freckles on her shoulders, no shine, no oil, no sweat sheen, no makeup. Her collarbone, shoulder and hip are anatomically correct, her hands have five fingers each.\n\nBehind her, softly out of focus: a bed with rumpled sheets, a wooden chair, morning haze in the air."
+    }
+  },
+  "5": {
+    "_meta": {
+      "title": "Negative"
+    },
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": [
+        "2",
+        0
+      ],
+      "text": "worst quality, low quality, bad anatomy, bad hands, extra fingers, watermark, jpeg artifacts, glossy skin, oily skin, plastic skin, heavy makeup, jewelry"
+    }
+  },
+  "6": {
+    "_meta": {
+      "title": "SLG (skip uncond layer 22, first half)"
+    },
+    "class_type": "SkipLayerGuidanceDiTSimple",
+    "inputs": {
+      "model": [
+        "1",
+        0
+      ],
+      "double_layers": "",
+      "single_layers": "22",
+      "start_percent": 0,
+      "end_percent": 0.5
+    }
+  },
+  "7": {
+    "_meta": {
+      "title": "Latent 832x1216"
+    },
+    "class_type": "EmptyFlux2LatentImage",
+    "inputs": {
+      "width": 832,
+      "height": 1216,
+      "batch_size": 1
+    }
+  },
+  "8": {
+    "_meta": {
+      "title": "KSampler 30 steps CFG4.5"
+    },
+    "class_type": "KSampler",
+    "inputs": {
+      "seed": 20261217,
+      "steps": 30,
+      "cfg": 4.5,
+      "sampler_name": "res_multistep",
+      "scheduler": "simple",
+      "denoise": 1,
+      "model": [
+        "6",
+        0
+      ],
+      "positive": [
+        "4",
+        0
+      ],
+      "negative": [
+        "5",
+        0
+      ],
+      "latent_image": [
+        "7",
+        0
+      ]
+    }
+  },
+  "9": {
+    "_meta": {
+      "title": "VAE Decode"
+    },
+    "class_type": "VAEDecode",
+    "inputs": {
+      "samples": [
+        "8",
+        0
+      ],
+      "vae": [
+        "3",
+        0
+      ]
+    }
+  },
+  "10": {
+    "_meta": {
+      "title": "Save"
+    },
+    "class_type": "SaveImage",
+    "inputs": {
+      "filename_prefix": "moss-probe/nsfw-portrait",
+      "images": [
+        "9",
+        0
+      ]
+    }
+  }
+}
