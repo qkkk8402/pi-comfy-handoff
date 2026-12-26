@@ -220,3 +220,37 @@ test('Civitai cannot reflect a key into a redirect or saved filename', async t =
     assert.deepEqual(await readdir(directory), []);
   });
 });
+
+test('HF retries denied anonymous resolve once with HF_TOKEN and strips auth before redirect', async t => {
+  await inDirectory(async directory => {
+    const url = 'https://huggingface.co/user/repo/resolve/main/file.safetensors';
+    const data = safetensors();
+    const calls: Array<[string, string | null]> = [];
+    t.mock.method(globalThis, 'fetch', async (input: URL, init?: RequestInit) => {
+      calls.push([input.href, new Headers(init?.headers).get('authorization')]);
+      if (calls.length === 1) return new Response(null, { status: 401 });
+      if (calls.length === 2) return new Response(null, { status: 302, headers: { location: 'https://cas-bridge.xethub.hf.co/blob' } });
+      return new Response(new Uint8Array(data));
+    });
+    await downloadLora(url, directory, data.length, 'civitai', 'hf-test');
+    assert.deepEqual(calls, [[url, null], [url, 'Bearer hf-test'], ['https://cas-bridge.xethub.hf.co/blob', null]]);
+  });
+});
+
+test('HF denied, missing and public downloads are distinguished without revealing a token', async t => {
+  await inDirectory(async directory => {
+    const url = 'https://huggingface.co/user/repo/resolve/main/file.safetensors';
+    let status = 403;
+    const data = safetensors();
+    const requests = t.mock.method(globalThis, 'fetch', async () =>
+      status === 200 ? new Response(new Uint8Array(data)) : new Response('hf-test', { status }));
+    await assert.rejects(downloadLora(url, directory, 1024), { code: 'hf_access_required' });
+    await assert.rejects(downloadLora(url, directory, 1024, undefined, 'hf-test'), (e: LoraDownloadError) =>
+      e.code === 'hf_access_denied' && !e.message.includes('hf-test'));
+    status = 404;
+    await assert.rejects(downloadLora(url, directory, 1024, undefined, 'hf-test'), { code: 'not_found' });
+    status = 200;
+    await downloadLora(url, directory, 1024, undefined, 'hf-test');
+    assert.equal(requests.mock.callCount(), 5);
+  });
+});

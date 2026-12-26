@@ -187,6 +187,10 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
   const civitaiApiKeyEnv = raw.civitaiApiKeyEnv ?? 'CIVITAI_API_KEY';
   if (typeof civitaiApiKeyEnv !== 'string' || !civitaiApiKeyEnv.trim()) throw new Error('civitaiApiKeyEnv must be a nonempty environment variable name');
   const civitaiApiKey = env[civitaiApiKeyEnv]?.trim() || undefined;
+  if (raw.hfToken !== undefined) throw new Error('hfToken must be provided through an environment variable, not JSON');
+  const hfTokenEnv = raw.hfTokenEnv ?? 'HF_TOKEN';
+  if (typeof hfTokenEnv !== 'string' || !hfTokenEnv.trim()) throw new Error('hfTokenEnv must be a nonempty environment variable name');
+  const hfToken = env[hfTokenEnv]?.trim() || undefined;
   const loraDirectory = raw.loraDirectory;
   if (loraDirectory !== undefined && (typeof loraDirectory !== 'string' || !loraDirectory.trim())) {
     throw new Error('loraDirectory must be a nonempty directory path');
@@ -230,7 +234,7 @@ export function parseManagerConfig(raw: Record<string, unknown>, cwd = process.c
     generationMinFreeMiB,
     comfyApiKey: env[typeof raw.comfyApiKeyEnv === 'string' ? raw.comfyApiKeyEnv : 'COMFYUI_API_KEY'],
     llamaApiKey: env[typeof raw.llamaApiKeyEnv === 'string' ? raw.llamaApiKeyEnv : 'LLAMA_API_KEY'],
-    civitaiApiKey,
+    civitaiApiKey, hfToken,
     token,
     timeouts: {
       requestMs: positiveInteger(values.requestMs, 30_000, 'requestMs'),

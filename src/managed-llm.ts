@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { ForegroundProcess } from './foreground-process.js';
+import { ForegroundProcess, type ProcessExitReporter } from './foreground-process.js';
 import { LlamaRouterClient, type LlamaRouterOptions } from './llama.js';
 import type { LlamaAdapter, ManagedLlmConfig, ManagedLlmModel, ModelState } from './types.js';
 
@@ -10,13 +10,13 @@ export class ManagedLlm implements LlamaAdapter {
   constructor(
     private readonly config: ManagedLlmConfig,
     private readonly url: string,
-    private readonly options: LlamaRouterOptions & { onModelMismatch?: (name: string, reported: string[]) => void },
+    private readonly options: LlamaRouterOptions & { reportExit?: ProcessExitReporter; onModelMismatch?: (name: string, reported: string[]) => void },
   ) {
     this.routers = {
       'llama.cpp': new LlamaRouterClient(url, { ...options, backend: 'llama.cpp' }),
       strata: new LlamaRouterClient(url, { ...options, backend: 'strata' }),
     };
-    this.process = new ForegroundProcess(config, url, 'managed LLM', (name, signal) => this.waitForServer(name, signal));
+    this.process = new ForegroundProcess(config, url, 'managed LLM', (name, signal) => this.waitForServer(name, signal), options.reportExit);
   }
 
   get currentModel(): string | undefined { return this.process.currentModel; }

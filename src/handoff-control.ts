@@ -41,7 +41,11 @@ export async function controlOffload(manager: ManagerClient, action: string, id?
   if (action === 'cancel' && ['preparing', 'offloaded'].includes(offload.state)) return manager.cancelOffload(id);
   // finish skips the cancellation grace period. Only a held plan has no running tool.
   if (action === 'finish' && offload.state === 'offloaded' && offload.mode === 'held') return manager.finishHeldOffload(id);
-  throw new Error('finish requires a held lease. Use cancel for a running lease or recover for a failed restore.');
+  if (offload.state === 'preparing' || offload.state === 'offloaded') {
+    throw new Error(`Offload ${id} is ${offload.state === 'preparing' ? 'preparing' : 'running'}. To stop it, use /offload cancel ${id}. Only held leases support finish.`);
+  }
+  if (offload.state === 'recovery_required') throw new Error(`Restore failed. Use /comfy recover ${id}`);
+  throw new Error(`Offload ${id} is ${offload.state}. Check /offload status`);
 }
 
 export async function repair(manager: ManagerClient, connect: () => Promise<unknown>) {

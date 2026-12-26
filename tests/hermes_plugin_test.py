@@ -286,7 +286,12 @@ class PluginTest(unittest.TestCase):
 
         self.assertEqual(command("status")["offload"]["id"], "lease-1")
         self.assertIn("error", command("cancel other"))
-        self.assertIn("held lease", command("finish lease-1")["error"])
+        self.assertIn("/offload cancel lease-1", command("finish lease-1")["error"])
+        self.host.offload.update(state="recovery_required")
+        self.assertIn("/comfy recover lease-1", command("cancel lease-1")["error"])
+        self.host.offload.update(state="complete")
+        self.assertIn("complete", command("finish lease-1")["error"])
+        self.host.offload.update(state="offloaded")
         self.assertEqual(self.host.offload_controls, [])
 
         self.assertEqual(command("cancel lease-1")["state"], "cancelling")

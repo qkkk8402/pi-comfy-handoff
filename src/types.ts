@@ -38,6 +38,7 @@ export interface ManagerConfig extends HostConfig {
   token?: string;
   logLevel?: 'silent' | 'error' | 'info' | 'debug';
   civitaiApiKey?: string;
+  hfToken?: string;
   loraDownloadsEnabled: boolean;
   loraDirectory?: string;
   loraMaxBytes: number;

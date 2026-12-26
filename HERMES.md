@@ -80,7 +80,7 @@ Hermes で同じ custom endpoint の別の公開モデル名を選び、その�
 
 例えばプロジェクトに API 形式の portrait.json を置き、「comfy_workflow で portrait.json を検証し、問題がなければ comfy_generate で生成して保存先を教えて」と依頼します。
 
-- `comfy_workflow` はワークフローの編集、検証、アップロード、サーバー上の保存、プリセット一覧に対応します。プリセットは `.comfy-handoff/presets.json` を優先し、なければ既存の `.pi/comfy-presets.json` を使います。
+- `comfy_workflow` はワークフローの編集、検証、アップロード、サーバー上の保存、プリセット一覧に対応します。プリセットは `.comfy-handoff/presets.json` を優先し、なければ既存の `.pi/comfy-presets.json` を使います。 両方が存在しない場合は同梱の16件を使います。
 - `comfy_generate` は path、paths（最大 32 件）、preset と inputs のいずれかで生成します。画像・動画はプロジェクトの `outputs/comfy/` に保存し、パスを返します。Pi 用の preview は提供しません。
 - `comfy_model` は LoRA の一覧とダウンロードに対応します。GPU ホストの設定が適用されます。
 
@@ -118,7 +118,7 @@ export COMFY_VRAM_OFFLOAD_TOOLS=terminal
 | `/comfy repair` | 復旧待ちなら対象 ID の復旧を依頼。未ロードなら接続。稼働中は拒否 |
 | `/comfy-cancel ID` | ターン中にもキャンセルを依頼 |
 | `/offload status` | リースの状態・ID を確認 |
-| `/offload cancel ID` ／ `/offload finish ID` | 実行中は cancel、保留中の作業を終了するときは finish |
+| `/offload cancel ID` ／ `/offload finish ID` | 準備中・実行中の中止は cancel。finish は state が offloaded で mode が held のときだけ使えます。 |
 | `/comfy connect` | 設定された LLM をロードし、接続結果を確認。初回自動接続の失敗後や手動アンロード後の再接続にも使う |
 | `/comfy resume` | このプロジェクトの待機・ダウンロードを再開 |
 | `/comfy cancel <id>` | 指定した生成またはオフロードのキャンセルを依頼 |

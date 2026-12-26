@@ -5,6 +5,7 @@ import { parseApiWorkflow } from './workflow.js';
 import type { Workflow } from './types.js';
 
 const MANIFESTS = ['.comfy-handoff/presets.json', '.pi/comfy-presets.json'];
+const BUNDLED_MANIFEST = 'examples/hermes-presets.json';
 const FORBIDDEN_NAMES = new Set(['__proto__', 'prototype', 'constructor']);
 const SAFE_NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const INPUT_TYPES = new Set(['string', 'number', 'integer', 'boolean']);
@@ -126,17 +127,23 @@ async function missingManifest(cwd: string, path: string): Promise<boolean> {
   }
 }
 
-async function loadManifest(cwd: string): Promise<Manifest> {
+async function loadManifest(cwd: string, bundledPresetRoot?: string): Promise<{ manifest: Manifest; workflowRoot: string }> {
   for (const path of MANIFESTS) {
     try {
-      return parseManifest(await readProjectJson(cwd, path));
+      return { manifest: parseManifest(await readProjectJson(cwd, path)), workflowRoot: cwd };
     } catch (error) {
       if (isErrno(error, 'ENOENT') && await missingManifest(cwd, path)) continue;
       if (error instanceof SyntaxError) throw new Error(`${path} contains invalid JSON`, { cause: error });
       throw error;
     }
   }
-  return { version: 1, presets: Object.create(null) as Record<string, Preset> };
+  if (bundledPresetRoot !== undefined) {
+    return {
+      manifest: parseManifest(await readProjectJson(bundledPresetRoot, BUNDLED_MANIFEST)),
+      workflowRoot: bundledPresetRoot,
+    };
+  }
+  return { manifest: { version: 1, presets: Object.create(null) as Record<string, Preset> }, workflowRoot: cwd };
 }
 
 async function loadPresetWorkflow(cwd: string, name: string, preset: Preset) {
@@ -151,12 +158,12 @@ async function loadPresetWorkflow(cwd: string, name: string, preset: Preset) {
   return workflow;
 }
 
-export async function listComfyPresets(cwd: string): Promise<Array<{
+export async function listComfyPresets(cwd: string, bundledPresetRoot?: string): Promise<Array<{
   name: string;
   description?: string;
   inputs: Record<string, { type: string; required?: boolean }>;
 }>> {
-  const manifest = await loadManifest(cwd);
+  const { manifest } = await loadManifest(cwd, bundledPresetRoot);
   return Object.entries(manifest.presets).map(([name, preset]) => ({
     name,
     ...(preset.description === undefined ? {} : { description: preset.description }),
@@ -167,10 +174,10 @@ export async function listComfyPresets(cwd: string): Promise<Array<{
   }));
 }
 
-export async function prepareComfyPreset(cwd: string, name: string, inputs: Record<string, unknown>): Promise<Workflow> {
+export async function prepareComfyPreset(cwd: string, name: string, inputs: Record<string, unknown>, bundledPresetRoot?: string): Promise<Workflow> {
   safeName(name, 'name');
   if (!record(inputs)) throw new Error('Preset inputs must be an object');
-  const manifest = await loadManifest(cwd);
+  const { manifest, workflowRoot } = await loadManifest(cwd, bundledPresetRoot);
   const preset = manifest.presets[name];
   if (!preset) throw new Error(`Unknown ComfyUI preset: ${name}`);
 
@@ -192,7 +199,7 @@ export async function prepareComfyPreset(cwd: string, name: string, inputs: Reco
     if (!valid) throw new Error(`Input ${key} for ComfyUI preset ${name} must be ${spec.type}`);
   }
 
-  const workflow = await loadPresetWorkflow(cwd, name, preset);
+  const workflow = await loadPresetWorkflow(workflowRoot, name, preset);
   for (const [key, spec] of Object.entries(preset.inputs)) {
     const node = workflow[spec.nodeId]!;
     if (Object.hasOwn(inputs, key)) node.inputs[spec.input] = inputs[key] as string | number | boolean;

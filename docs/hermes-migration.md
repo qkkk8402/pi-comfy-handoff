@@ -34,14 +34,19 @@ npm run handoff -- status
 
 ## プリセットを導入する
 
-新しいプロジェクトで以下をリポジトリのルートから実行します。既存の `.pi/comfy-presets.json` がある場合、新ファイルを置くとそちらが優先されます。既存の定義を使い続ける場合は必要な項目だけを既存の `presets` に追記してください。
+Hermes は `.comfy-handoff/presets.json`、次に `.pi/comfy-presets.json` を探します。両方とも存在しないプロジェクトでは同梱の16プリセットを利用できます。プリセットやテンプレートをプロジェクトにコピーする必要はありません。空の設定は空の一覧になり、壊れた設定はエラーになります。リポジトリのルートから実行すると、たとえば次のようにプリセットを利用できます。
+
+```bash
+npm run handoff -- generate --preset wai-illustrious --inputs '{"prompt":"a mountain lake at dawn","seed":42}' --count 3
+npm run handoff -- wait-ready 180
+```
+
+プロジェクトごとに編集する場合は、以下をリポジトリのルートから実行してからコピーを編集してください。既存の `.pi/comfy-presets.json` を使い続ける場合は、必要な定義を既存ファイルの `presets` に追記してください。
 
 ```bash
 mkdir -p "$COMFY_PROJECT_ROOT/.comfy-handoff" "$COMFY_PROJECT_ROOT/templates"
 cp -n templates/*.api.json "$COMFY_PROJECT_ROOT/templates/"
 cp -n examples/hermes-presets.json "$COMFY_PROJECT_ROOT/.comfy-handoff/presets.json"
-npm run handoff -- generate --preset wai-illustrious --inputs '{"prompt":"a mountain lake at dawn","seed":42}' --count 3
-npm run handoff -- wait-ready 180
 ```
 
 [16 件の設定例](../examples/hermes-presets.json) は元のモデル、LoRA、ノード名を使います。必要なモデルや拡張は GPU ホスト側で用意してください。H3 の prompt は専用の conditioning ノードへ渡します。編集用 H3 にはアップロード済みの `image` も必要です。未定義の入力は生成前に拒否します。

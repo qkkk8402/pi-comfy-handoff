@@ -5,7 +5,7 @@ import { offloadDescription, offloadParameters, runOffload } from './offload-cli
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readFile, unlink, writeFile } from 'node:fs/promises';
 import { resolve, isAbsolute } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Check } from 'typebox/value';
 import { ComfyClient } from './comfy.js';
 import { parseConfig } from './config.js';
@@ -84,6 +84,7 @@ async function createRuntime(probeModel: boolean) {
     async refreshAuth() { return runtime; },
     preview: false,
     clientName: 'Hermes',
+    bundledPresetRoot: fileURLToPath(new URL('../../', import.meta.url)),
     resumeHint: 'Use /comfy resume or the Node CLI resume command to continue.',
   });
   if (probeModel) await preferLoadedModel(manager, ctx);
@@ -203,7 +204,7 @@ async function runHermesOffload(): Promise<void> {
 }
 
 async function runTool(name: string, payload?: string): Promise<unknown> {
-  const runtime = await createRuntime(true);
+  const runtime = await createRuntime(name === 'comfy_generate');
   const tool = runtime.tools.find(candidate => candidate.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   const raw = payload ?? await readStdin();

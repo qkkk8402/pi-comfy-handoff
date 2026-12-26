@@ -20,6 +20,11 @@ test('manager defaults to loopback and disables unbounded LLM autoload behavior'
   assert.equal(config.loraDirectory, undefined);
   assert.equal(config.loraMaxBytes, 1024 ** 3);
   assert.equal(config.loraDownloadsEnabled, true);
+  assert.equal(parseManagerConfig({}, '/', { HF_TOKEN: ' hf-test ' }).hfToken, 'hf-test');
+  assert.equal(parseManagerConfig({ hfTokenEnv: 'ALT_HF' }, '/', { ALT_HF: 'alternate' }).hfToken, 'alternate');
+  assert.equal(parseManagerConfig({}, '/', { HF_TOKEN: ' ' }).hfToken, undefined);
+  assert.throws(() => parseManagerConfig({ hfToken: 'secret' }), /environment variable/);
+  assert.throws(() => parseManagerConfig({ hfTokenEnv: '' }), /hfTokenEnv/);
   assert.equal(parseManagerConfig({}, '/', {}).civitaiApiKey, undefined);
   assert.equal(parseManagerConfig({ logLevel: 'debug' }).logLevel, 'debug');
   assert.throws(() => parseManagerConfig({ logLevel: 'trace' }), /logLevel/);

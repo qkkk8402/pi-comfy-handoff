@@ -37,6 +37,7 @@ export interface ClientToolsOptions {
   refreshAuth(ctx: ClientToolContext, cwd: string): Promise<ClientRuntime>;
   preview?: boolean;
   clientName?: string;
+  bundledPresetRoot?: string;
   resumeHint?: string;
 }
 const text = (value: unknown): ClientToolResult => ({ content: [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }], details: value });
@@ -138,7 +139,7 @@ export function createClientTools(options: ClientToolsOptions): ClientToolDefini
           return text(validateApiWorkflow(await readProjectJson(ctx.cwd, path), await comfy.objectInfo()));
         }
         case 'presets':
-          return text(await listComfyPresets(ctx.cwd));
+          return text(await listComfyPresets(ctx.cwd, options.bundledPresetRoot));
         default:
           throw new Error(`Unknown comfy_workflow action: ${String(args.action)}`);
       }
@@ -179,7 +180,7 @@ export function createClientTools(options: ClientToolsOptions): ClientToolDefini
         }
         for (let i = 0; i < count; i++) {
           const inputs = count > 1 ? { ...args.inputs, seed: Number(seed) + i } : args.inputs ?? {};
-          const workflow = await prepareComfyPreset(ctx.cwd, args.preset!, inputs);
+          const workflow = await prepareComfyPreset(ctx.cwd, args.preset!, inputs, options.bundledPresetRoot);
           const checked = validateApiWorkflow(workflow, info);
           if (!checked.valid) throw new Error(`preset ${args.preset}: ${JSON.stringify(checked.errors)}`);
           workflows.push(workflow);
@@ -247,7 +248,7 @@ export function createClientTools(options: ClientToolsOptions): ClientToolDefini
 
   tools.push({
     name: 'comfy_model', label: 'Manage ComfyUI LoRAs', executionMode: 'sequential',
-    description: 'LoRA only. list reads installed LoRA filenames from ComfyUI LoraLoader. download requires an exact public Hugging Face resolve URL or Civitai api/download/models URL explicitly supplied by the user; the manager handles optional Civitai authentication. Never request API keys or include credentials in URLs.',
+    description: 'LoRA only. list reads installed LoRA filenames from ComfyUI LoraLoader. download requires an exact Hugging Face resolve URL or Civitai api/download/models URL explicitly supplied by the user; the manager handles optional Hugging Face and Civitai authentication. Never request API keys or include credentials in URLs.',
     parameters: modelParameters,
     async execute(_id, args: ModelArgs, signal, _update, ctx) {
       requireEnabled(ctx.cwd);

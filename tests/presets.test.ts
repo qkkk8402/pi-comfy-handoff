@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { writeProjectJson } from '../src/files.js';
 import { listComfyPresets, prepareComfyPreset } from '../src/presets.js';
@@ -145,4 +145,55 @@ test('shared manifest takes precedence over legacy Pi presets and errors do not 
     await writeFile(join(cwd, '.comfy-handoff/presets.json'), '{');
     await assert.rejects(listComfyPresets(cwd), /invalid JSON/);
   } finally { await rm(cwd, { recursive: true, force: true }); }
+});
+
+
+test('bundled presets are opt-in and resolve their workflow from the installation without project writes', async t => {
+  const cwd = await project();
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const bundledPresetRoot = process.cwd();
+  await mkdir(join(cwd, 'templates'));
+  await writeFile(join(cwd, 'templates', 'h3-image-t2i.api.json'), '{}');
+
+  assert.deepEqual(await listComfyPresets(cwd), []);
+  await assert.rejects(prepareComfyPreset(cwd, 'h3-image-t2i', { prompt: 'A tree' }), /Unknown ComfyUI preset/);
+
+  const presets = await listComfyPresets(cwd, bundledPresetRoot);
+  assert.equal(presets.length, 16);
+  assert.ok(presets.some(preset => preset.name === 'h3-image-t2i'));
+  const prepared = await prepareComfyPreset(cwd, 'h3-image-t2i', { prompt: 'A tree' }, bundledPresetRoot);
+  assert.equal(prepared['4']?.inputs.prompt, 'A tree');
+  assert.deepEqual((await readdir(cwd)).sort(), ['.pi', 'templates', 'workflows']);
+  assert.deepEqual(await readdir(join(cwd, '.pi')), []);
+  assert.equal(await readFile(join(cwd, 'templates', 'h3-image-t2i.api.json'), 'utf8'), '{}');
+});
+
+test('bundled presets respect project configuration including empty and unreadable manifests', async t => {
+  const cwd = await project();
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const bundledPresetRoot = process.cwd();
+  const legacy = join(cwd, '.pi', 'comfy-presets.json');
+  await writeManifest(cwd, {
+    legacy: { workflow: 'workflows/example.json', inputs: {} },
+  });
+  assert.deepEqual((await listComfyPresets(cwd, bundledPresetRoot)).map(preset => preset.name), ['legacy']);
+  assert.equal((await prepareComfyPreset(cwd, 'legacy', {}, bundledPresetRoot))['1']?.class_type, 'FixtureNode');
+  await assert.rejects(
+    prepareComfyPreset(cwd, 'h3-image-t2i', { prompt: 'A tree' }, bundledPresetRoot),
+    /Unknown ComfyUI preset/,
+  );
+
+  await writeManifest(cwd, {});
+  assert.deepEqual(await listComfyPresets(cwd, bundledPresetRoot), []);
+  await writeFile(legacy, '{');
+  await assert.rejects(listComfyPresets(cwd, bundledPresetRoot), /invalid JSON/);
+  await rm(legacy);
+  await symlink(join(cwd, 'missing.json'), legacy);
+  await assert.rejects(listComfyPresets(cwd, bundledPresetRoot), { code: 'ENOENT' });
+
+  await mkdir(join(cwd, '.comfy-handoff'));
+  await writeProjectJson(cwd, '.comfy-handoff/presets.json', { version: 1, presets: {} });
+  assert.deepEqual(await listComfyPresets(cwd, bundledPresetRoot), []);
+  await writeFile(join(cwd, '.comfy-handoff', 'presets.json'), '{');
+  await assert.rejects(listComfyPresets(cwd, bundledPresetRoot), /invalid JSON/);
 });
