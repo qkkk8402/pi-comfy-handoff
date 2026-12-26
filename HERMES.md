@@ -124,6 +124,16 @@ export COMFY_VRAM_OFFLOAD_TOOLS=terminal
 | `/comfy cancel <id>` | 指定した生成またはオフロードのキャンセルを依頼 |
 | `/comfy recover <id>` | recovery_required の実行で manager の復旧処理を開始 |
 
+### 切り替えたモデルがすぐ元に戻るとき
+
+1. `/comfy models` で公開名を確認し、Hermesの会話で使うモデルに同じ公開名を選びます。自動切り替えが有効なら、そのモデルへの最初の推論でManagerがロードします。
+2. 先に `/comfy switch MODEL` でロードした場合は、次のメッセージを送る前にHermes側の選択も合わせます。`selectionHint` に表示する案内はManager側の設定に基づきます。補助タスクや別セッションが古いモデルを指定していないかも確認してください。
+3. 手動選択を維持するにはManagerの設定JSONの最上位に `"autoSwitchModels": false` を指定して再起動します。異なるモデルへの推論にはHTTP 409が返ります。起動直後の初回接続と明示的なロードは有効です。
+
+Managerログの `model switch source=inference` で切り替え元と先を確認できます。失敗時の `/comfy status --json` では、`modelOperation.model` が要求先、`restoredModel` が復元したモデルです。起動時に終了コード2が出る場合は[エンジン別の起動引数](docs/manager.md#エンジン別の起動引数)も確認してください。
+
+### 生成の中断と再開
+
 ComfyUI生成中にHermes の /stop や実行期限で待機が中断しても、ホストの処理は継続します。まず状態を確認し、同じ生成を再依頼せずに resume してください。復旧が必要なときは recover の後、状態を確認して resume します。通常の /comfy コマンドは実行中のターンが終わるまで保留される場合があります。
 
 **LLM が利用できないとき**は別端末で同じ環境変数を設定し、次のように操作できます。Node CLI は `COMFY_PROJECT_ROOT` を使い、未設定時にはカレントディレクトリを使います。

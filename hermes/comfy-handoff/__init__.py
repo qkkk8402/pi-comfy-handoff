@@ -278,7 +278,7 @@ def _format_status(output):
              f"Manager: {manager_phase} · phase: {status.get('phase', 'unknown')}"]
     offload = status.get("offload") or {}
     operation = status.get("modelOperation") or {}
-    model = operation.get("model") or offload.get("modelId") or status.get("model")
+    model = operation.get("restoredModel") or operation.get("model") or offload.get("modelId") or status.get("model")
     if model:
         lines.append(f"Model: {model}")
     count = status.get("inferenceRequests")
@@ -287,6 +287,11 @@ def _format_status(output):
     vram = status.get("vram") or {}
     if all(isinstance(vram.get(key), (float, int)) for key in ("usedMiB", "totalMiB")):
         lines.append(f"VRAM: {vram['usedMiB']:.0f} / {vram['totalMiB']:.0f} MiB")
+    ram = status.get("ram") or {}
+    if all(isinstance(ram.get(key), (float, int)) for key in ("freeMiB", "totalMiB")):
+        lines.append(f"RAM free: {ram['freeMiB']:.0f} / {ram['totalMiB']:.0f} MiB")
+    if isinstance(ram.get("availableMiB"), (float, int)):
+        lines.append(f"RAM available: {ram['availableMiB']:.0f} MiB")
     run_id = status.get("id")
     if run_id:
         lines.append(f"Run: {run_id}")

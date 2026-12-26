@@ -87,6 +87,32 @@ npm run models -- switch llama-b
 
 各コマンドは共通の `llamaServerUrl`（ループバックのHTTPルート）で待ち受け、フォアグラウンドで動作させます。`command` は実行ファイル、`cwd` は作業ディレクトリ、`args` は1要素1引数です。シェル展開は行いません。環境変数はモデルごとに `"env": { "CPUS": "2-5" }` のように上書きできます。起動・停止の待ち時間は `startupTimeoutMs` と `stopTimeoutMs` で調整します。コマンドを含む設定ファイルは信頼できる管理者だけが編集できるようにしてください。
 
+### エンジン別の起動引数
+
+`managedLlm.models.<公開名>.args` は、そのモデルの `command` に渡す引数です。配列の1要素に1引数を指定します。
+
+- **llama.cpp** は `llama-server` または利用するラッパーの引数を指定します。ルーターモードでは `--models-dir` でディレクトリを選び、`--no-models-autoload` でルーター自身による自動ロードを無効にします。モデル個別の引数は利用するサーバーやラッパーの設定に従います。
+- **Strata** の `serve/server.py` には `--engine strata --config /path/to/launch.json --host 127.0.0.1 --port 8080 --lazy --idle-unload 0` のようにサーバー引数を渡します。ポートは `llamaServerUrl` に合わせます。エンジン固有の引数は `--config` が指す起動JSONの `user_args` に追加します。
+- **OpenAI互換の単一モデルサーバー** は実際の起動コマンドに従います。モデル指定、リスン先などをサーバーごとに設定し、`llamaServerUrl` と同じループバックアドレスとポートでAPIを提供します。プロセスを停止するとモデルが解放されるようにします。
+
+#### StrataでのExpert読み込み
+
+Qwenのロード中にStrata Engineが終了し、エンジンログに大きなExpert Arenaの確保とRAM不足の兆候がある場合は、対象モデルの起動JSONに `--mmap-experts` を追加して切り分けられます。
+
+```json
+{
+  "user_args": ["--mmap-experts"]
+}
+```
+
+これは追加箇所の例です。既存の `user_args` にESPなどの設定がある場合は、その配列に追記します。再ロード後にエンジンログの起動引数と `experts via mmap` の行を確認します。ロード時間や推論速度はRAMやストレージ構成で変わります。
+
+`--mmap-experts` を `serve/server.py` の引数に渡すと、サーバーは引数エラーで終了コード2を返します。Managerは直接のPython起動でこの誤設定を検出し、起動時に修正先を案内します。ラッパー内部の引数はラッパー側で確認してください。Engineの異常終了時は `--config` が指す起動JSONの `log` も確認できます。
+
+切り替え中はManagerが各段階と10秒ごとにホストRAMを記録します。`GET /status` の `ram.freeMiB` は空き容量、`totalMiB` は総量です。Linuxで取得できる `availableMiB` は回収可能なキャッシュなどを考慮した `MemAvailable` です。VRAMの空きとは別に確認してください。
+
+明示的な `--mmap-experts` とRAM不足時の自動フォールバックでは、RAMキャッシュの使い方が異なる場合があります。推論時の `file tier I/O` と生成速度も比較してください。SIGSEGVの原因をこの設定だけで特定することはできません。
+
 ## Strataを外部で起動する場合
 
 複数モデルを切り替える場合は、次節の子プロセス管理を選べます。`strata` を省略するか、`"strata": { "processManagement": "external" }` を指定すると、従来どおり外部のStrataに接続します。
@@ -146,7 +172,7 @@ npm run manager -- --config manager.json
 ### 起動や切替に失敗した場合
 
 - **起動できない場合**はマネージャーの端末でエラーを確認します。ポートが使用中なら、既存サーバーを停止するか、`llamaServerUrl` と `--port` を一緒に変更してください。
-- **切替先が起動しない場合**は `/comfy status` を確認します。管理対象モデルを `/comfy switch` または `POST /connect` で明示的に切り替え、ロード済みの旧モデルを停止した後に失敗すると、旧モデルの復元を1回試みます。成功時も切り替え自体は失敗と報告し、段階は `previous_model_restored` になります。失敗時は `previous_model_restore_failed` となり、推論を停止したままにします。推論時の自動切り替えや初回接続には適用しません。子プロセス異常終了時は Manager ログのモデル名、終了コード、シグナルを確認してください。設定ファイルを修正した場合はマネージャーを再起動します。
+- **切替先が起動しない場合**は `/comfy status` を確認します。管理対象モデルを `POST /connect`（`/comfy switch` を含む）、`POST /llama/models/load`、または推論要求で切り替え、ロード済みの旧モデルを停止した後に失敗すると、旧モデルの復元を1回試みます。成功時も切り替え自体は失敗と報告し、段階は `previous_model_restored` になります。失敗時は `previous_model_restore_failed` となり、推論を停止したままにします。初回接続など旧モデルがない場合は復元しません。元の推論を旧モデルで再実行することもありません。子プロセス異常終了時は Manager ログのモデル名、終了コード、シグナルを確認してください。設定ファイルを修正した場合はマネージャーを再起動します。
 - **生成中にマネージャーが停止した場合**は、再起動時に保存済みのモデルIDが `defaultModel` より優先されます。そのモデルの設定を残したまま、`/comfy` →「生成の待機・復旧を続ける」を選んでください。
 
 ## 管理プロセスのログ
