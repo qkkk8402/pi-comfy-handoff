@@ -156,3 +156,21 @@ test('named managed models validate launch settings and allow a CLI default over
   assert.throws(() => parseManagerConfig({ startupModel: 'x' }), /--model requires/);
   assert.throws(() => parseManagerConfig({ managedLlm: { defaultModel: 'bad', models: { bad: { backend: 'openai', command: '/bin/true', env: { MODE: 3 } } } } }), /valid environment names and string values/);
 });
+
+test('rejects --mmap-experts passed to the Strata Python server at configuration time', () => {
+  const prefix = ['-B', 'serve/server.py', '--engine', 'strata', '--config', './engine.json'];
+  const command = '/opt/Strata/python/bin/python3';
+  const args = [...prefix, '--mmap-experts'];
+  const model = { backend: 'strata', command, args };
+  const mixed = (m: typeof model) => ({ managedLlm: { defaultModel: 'm', models: { m } } });
+  assert.throws(() => parseManagerConfig(mixed(model)), /managedLlm.models.m.args.*--mmap-experts.*user_args.*--config/);
+  assert.throws(() => parseManagerConfig(mixed({ ...model, args: ['-m', 'serve.server', '--mmap-experts'] })), /user_args/);
+  assert.doesNotThrow(() => parseManagerConfig(mixed({ ...model, args: prefix })));
+  assert.doesNotThrow(() => parseManagerConfig(mixed({ ...model, command: './wrapper.sh' })));
+
+  const legacy = { llmBackend: 'strata', strata: {
+    processManagement: 'managed', defaultModel: 'm', command, args: prefix,
+    profiles: { mmap: ['--mmap-experts'] }, models: { m: { profile: 'mmap' } },
+  } };
+  assert.throws(() => parseManagerConfig(legacy), /strata.models.m.*--mmap-experts.*user_args/);
+});

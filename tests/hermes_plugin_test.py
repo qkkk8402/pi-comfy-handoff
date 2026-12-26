@@ -303,9 +303,18 @@ class PluginTest(unittest.TestCase):
         ])
         self.assertEqual(self.host.unexpected, [])
 
+    def test_status_distinguishes_restored_model_and_ram(self):
+        self.host.state.update(ram={"freeMiB": 100, "availableMiB": 500, "totalMiB": 900},
+                               modelOperation={"state": "failed", "model": "broken", "restoredModel": "resident"})
+        status = self.ctx.command("status")
+        self.assertIn("Model: resident", status)
+        self.assertIn("RAM free: 100 / 900 MiB", status)
+        self.assertIn("RAM available: 500 MiB", status)
+
     def test_switch_sends_explicit_model_even_with_a_resident_model(self):
         self.host.models = [{"id": "resident", "status": "loaded"}]
         result = json.loads(self.ctx.command("switch requested"))
+        self.assertIn("Select the same model in Hermes", result["selectionHint"])
         self.assertEqual(result["modelOperation"]["model"], "requested")
         self.assertEqual([op["modelId"] for op in self.host.connects], ["requested"])
         self.assertEqual(self.host.unexpected, [])

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { freemem, totalmem } from 'node:os';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -23,7 +25,20 @@ import type { ComfyAdapter, LlamaAdapter, ManagerConfig, Workflow } from './type
 const BODY_LIMIT = 10 * 1024 * 1024;
 const SAFE_HEADERS = ['accept-ranges', 'cache-control', 'content-disposition', 'content-length', 'content-range', 'content-type'];
 
+function hostRam() {
+  const mib = 1024 ** 2;
+  const ram = { freeMiB: Math.round(freemem() / mib), totalMiB: Math.round(totalmem() / mib) };
+  if (process.platform === 'linux') {
+    try {
+      const match = /^MemAvailable:\s+(\d+) kB/m.exec(readFileSync('/proc/meminfo', 'utf8'));
+      if (match) return { ...ram, availableMiB: Math.round(Number(match[1]) / 1024) };
+    } catch { /* Diagnostics must not block switching on hosts without procfs. */ }
+  }
+  return ram;
+}
+
 interface ModelOperation {
+  restoredModel?: string;
   id: string;
   operation: 'load' | 'unload' | 'connect' | 'recover';
   model: string;
@@ -408,7 +423,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     catch (error) { sample = { source: 'host', error: error instanceof Error ? error.message : 'VRAM telemetry unavailable' }; }
     const selected = operationId === undefined ? modelOperationState : recentConnections.get(operationId)?.operation;
     const operation = selected ? { ...selected, elapsedMs: selected.state === 'complete' || selected.state === 'failed' ? selected.elapsedMs : Date.now() - selected.startedAt } : undefined;
-    return { ...publicState(state), inferenceRequests: inFlight, waitingInference: inferenceWait.size, vram: sample, managerPhase: transition ?? (acceptingInference ? 'llm_ready' : 'paused'), ...(operation ? { modelOperation: operation } : {}), offload: offload.get() };
+    return { ...publicState(state), inferenceRequests: inFlight, waitingInference: inferenceWait.size, vram: sample, ram: hostRam(), autoSwitchModels: !!managedConfig && config.autoSwitchModels !== false, managerPhase: transition ?? (acceptingInference ? 'llm_ready' : 'paused'), ...(operation ? { modelOperation: operation } : {}), offload: offload.get() };
   };
   const updateGate = async (state?: RunState): Promise<void> => {
     const current = state ?? await runner.status();
@@ -479,18 +494,21 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     return op;
   };
 
-  const runModelConnection = async (op: ModelOperation, modelId?: string, reset = false, recoveryRunId?: string, restoreOnFailure = false): Promise<void> => {
+  const runModelConnection = async (op: ModelOperation, modelId?: string, reset = false, recoveryRunId?: string): Promise<void> => {
     const phase = (value: string) => {
       op.phase = value;
-      logger.log('info', `model ${op.operation} id=${op.id} phase=${value} elapsed=${Math.floor((Date.now() - op.startedAt) / 1000)}s`);
+      logger.log('info', `model ${op.operation} id=${op.id} model=${safeModelId(op.model)} phase=${value} ram=${JSON.stringify(hostRam())} elapsed=${Math.floor((Date.now() - op.startedAt) / 1000)}s`);
     };
+    const heartbeat = setInterval(() => phase(op.phase), 10_000);
+    heartbeat.unref();
+    timers.add(heartbeat);
     let previousModel: string | undefined;
     op.state = 'running';
     try {
       const runState = await runner.status();
       if (runState.state === 'running' || runState.state === 'recovery_required') throw new Error('Recover the active generation before connecting a model');
       phase('waiting_for_inference');
-      await waitForInference(config.timeouts.modelMs);
+      await waitForInference(op.operation === 'load' ? undefined : config.timeouts.modelMs);
       if (!ready) throw new Error('Manager is shutting down');
       phase('checking_model_catalog');
       const models = await listRoutedModels();
@@ -506,7 +524,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         if (managedProcess && managedProcess.currentModel !== target.name) {
           const current = managedProcess.currentModel;
           await managedProcess.stop();
-          if (restoreOnFailure && current && models.some(m => m.name === current && m.status === 'loaded')) {
+          if (!recoveryRunId && current && models.some(m => m.name === current && m.status === 'loaded')) {
             previousModel = current;
           }
         }
@@ -521,13 +539,15 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       phase('llama_load');
       if (!ready) throw new Error('Manager is shutting down');
       await strataProcess?.start(target.name);
-      await runner.connect(target.name);
+      if (op.operation === 'load') await llama.load(target.name);
+      else await runner.connect(target.name);
       if (strataHandoff?.model === target.name) strataHandoff.needsReset = false;
       else strataHandoff = undefined;
       op.state = 'complete';
       acceptingInference = true;
       phase('loaded');
     } catch (error) {
+      logger.log('debug', `model failure id=${op.id} phase=${op.phase} ram=${JSON.stringify(hostRam())}`);
       let failure = redactClientError(error);
       // Keep the model reservation until rollback finishes. Never replay the request
       // against the old model or mark the requested switch as successful.
@@ -547,6 +567,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
           }
           acceptingInference = true;
           strataHandoff = undefined;
+          op.restoredModel = previousModel;
           phase('previous_model_restored');
           failure = `Switch failed. Restored previous model ${previousModel}. ${failure}`;
         } catch (rollbackError) {
@@ -560,6 +581,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       if (previousModel) throw new Error(op.error, { cause: error });
       throw error;
     } finally {
+      clearInterval(heartbeat); timers.delete(heartbeat);
       op.elapsedMs = Date.now() - op.startedAt;
       transition = undefined;
     }
@@ -636,7 +658,12 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         autoConnectAvailable = false;
         break;
       }
-      if (loaded.length && (!managedConfig || config.autoSwitchModels === false)) return conflict();
+      const current = loaded[0];
+      if (current && managedConfig && config.autoSwitchModels === false) {
+        sendError(res, 409, `Loaded model: ${current.name}. Select it in Hermes or use /comfy switch ${requested}. Automatic switching is disabled.`);
+        return;
+      }
+      if (current && !managedConfig) return conflict();
       if (!loaded.length && !autoConnectAvailable) {
         sendError(res, 503, 'No model is connected. Connect a model through /comfy first'); return;
       }
@@ -647,6 +674,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       if (!target) throw new HttpError(400, 'No model is available');
 
       autoConnectAvailable = false;
+      if (current) logger.log('info', `model switch source=inference from=${safeModelId(current.name)} to=${safeModelId(target.name)}`);
       const op = reserveModelConnection('connect', target.name);
       const task = runModelConnection(op, target.name).finally(() => { automaticConnection = undefined; });
       automaticConnection = { modelId: target.name, task };
@@ -722,43 +750,8 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       sendError(res, 409, op.error); return;
     }
     sendJson(res, 202, { success: true, model: name, status: 'accepted', operation, modelOperation: { state: op.state, phase: op.phase } });
-    const heartbeat = setInterval(() => log('info', op.phase), 10_000);
-    heartbeat.unref(); timers.add(heartbeat);
-    void (async () => {
-      try {
-        op.state = 'running';
-        log('info', 'validating');
-        const runState = await runner.status();
-        if (runState.state === 'running' || runState.state === 'recovery_required') throw new Error('Recover the active generation before changing models');
-        log('info', 'checking_model_catalog');
-        const models = await listRoutedModels();
-        const target = models.find(model => model.name === name);
-        if (!target) throw new Error(`llama-server model not found: ${name}`);
-        logger.log('debug', `model ${operation} resolved requested=${safeModelId(name)} ${modelDetails(target.name)}`);
-        if (!managedProcess && models.some(model => model.name !== target.name && model.status !== 'unloaded')) throw new Error('Other llama-server models are resident');
-        if (target.status !== 'loaded') {
-          const queue = await comfy.queue();
-          if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
-        }
-        log('info', 'waiting_for_inference');
-        await waitForInference();
-        if (target.status !== 'loaded') {
-          if (managedProcess && managedProcess.currentModel !== target.name) await managedProcess.stop();
-          log('info', 'freeing_comfyui'); await comfy.free();
-          log('info', 'waiting_for_vram'); await waitForVramRelease();
-        }
-        log('info', `llama_${operation}`);
-        if (!ready) throw new Error('Manager is shutting down');
-        await strataProcess?.start(name);
-        if (strataHandoff?.model !== name) strataHandoff = undefined;
-        await llama[operation](name);
-        op.state = 'complete'; op.phase = operation === 'load' ? 'loaded' : 'unloaded'; op.elapsedMs = Date.now() - startedAt;
-        acceptingInference = true; transition = undefined; log('info', 'complete');
-      } catch (error) {
-        op.state = 'failed'; op.elapsedMs = Date.now() - startedAt; op.error = redactClientError(error);
-        acceptingInference = false; transition = undefined; log('error', op.phase, `error=${safeError(error)}`);
-      } finally { clearInterval(heartbeat); timers.delete(heartbeat); }
-    })();
+    // The asynchronous API reports the outcome via /status and the model catalog.
+    void runModelConnection(op, name).catch(() => undefined);
   };
 
   const handler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -1069,10 +1062,10 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         const op = reserveModelConnection('connect', modelId, operationId);
         if (operationId) {
           sendJson(res, 202, { operationId });
-          void runModelConnection(op, modelId, reset, undefined, true).catch(() => undefined);
+          void runModelConnection(op, modelId, reset).catch(() => undefined);
           return;
         }
-        await runModelConnection(op, modelId, reset, undefined, true);
+        await runModelConnection(op, modelId, reset);
         sendJson(res, 200, { ready: true }); return;
       }
 

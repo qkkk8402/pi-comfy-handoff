@@ -110,6 +110,7 @@ test('first inference connects an unloaded managed Strata model and opt-out bloc
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'b', messages: [] }),
     });
     assert.equal(wrongModel.status, 409);
+    assert.match(await wrongModel.text(), /Loaded model: a.*switch b/);
     assert.deepEqual(events, [], 'a request for another model must not trigger a switch');
 
     const switchResponse = await fetch(`${base}/llama/models/load`, {
@@ -128,6 +129,18 @@ test('first inference connects an unloaded managed Strata model and opt-out bloc
     });
     assert.equal(inference.status, 200);
     assert.equal((await inference.json() as { model: string }).model, 'b');
+
+    const failedLoad = await fetch(base + '/llama/models/load', {
+      method: 'POST', body: JSON.stringify({ model: 'broken' }),
+    });
+    assert.equal(failedLoad.status, 202);
+    const rollback = await waitFor(async () => await (await fetch(base + '/status')).json() as any,
+      state => state.modelOperation?.state === 'failed');
+    assert.equal(rollback.modelOperation.restoredModel, 'b');
+    assert.equal(rollback.modelOperation.phase, 'previous_model_restored');
+    assert.equal(rollback.autoSwitchModels, false);
+    assert.ok(rollback.ram.totalMiB > 0 && rollback.ram.freeMiB >= 0);
+    assert.equal((await inferB()).status, 200);
 
     // Process exits while /v1/load is in flight, after the health probe.
     const crashed = await connect('broken');
@@ -312,7 +325,7 @@ test('named models switch protocols on one port and restart a direct server afte
     assert.equal((await infer('direct')).status, 200);
     assert.equal((await infer('broken')).status, 502);
     assert.ok(lines.some(line => line.includes('managed process exited unexpectedly model="broken" code=1')));
-    assert.equal((await infer('citri')).status, 503);
+    assert.equal((await infer('direct')).status, 200);
     assert.equal((await post('/connect', { modelId: 'citri' })).status, 200);
     assert.equal((await post('/llama/models/unload', { model: 'citri' })).status, 200);
     assert.equal((await props()).models_autoload, false);

@@ -373,7 +373,11 @@ async function main(argv: string[]): Promise<void> {
     return;
   }
   if (command === 'switch' && argv.length === 2 && arg?.trim()) {
-    emit({ result: await commandConnect(arg) }); return;
+    const state = await commandConnect(arg);
+    const selectionHint = `Manager connected ${arg}. Select the same model in Hermes before the next request. ` +
+      (state.autoSwitchModels === false ? 'Requests for another model will be rejected.' :
+        'A request for another model may switch the Manager back.');
+    emit({ result: { ...state, selectionHint } }); return;
   }
   const { manager, comfy, config } = await createRuntime(false);
   if (command === 'monitor' && (argv.length === 1 || (argv.length === 2 && arg === '--repair'))) {

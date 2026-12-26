@@ -42,6 +42,17 @@ function argsList(value: unknown, name: string): string[] {
   return [...value] as string[];
 }
 
+function validateStrataServerArgs(command: string, args: string[], field: string): void {
+  if (!args.includes('--mmap-experts')) return;
+  const isServerScript = (path: string) => /(?:^|[\\/])serve[\\/]server\.py$/.test(path);
+  const isPython = /(?:^|[\\/])python(?:[0-9.]+)?(?:\.exe)?$/.test(command);
+  const invokesServer = isServerScript(command) || (isPython && args.some((arg, i) =>
+    isServerScript(arg) || (arg === '-m' && args[i + 1] === 'serve.server')));
+  if (invokesServer) {
+    throw new Error(`${field} passes --mmap-experts to Strata serve/server.py. Move it to user_args in the engine launch JSON selected by --config.`);
+  }
+}
+
 function strataConfig(raw: unknown, cwd: string, llamaServerUrl: string): ManagerConfig['strata'] {
   if (raw === undefined) return undefined;
   const value = record(raw, 'strata');
@@ -90,6 +101,7 @@ function strataConfig(raw: unknown, cwd: string, llamaServerUrl: string): Manage
       args.push(...profileMap.get(model.profile)!);
     }
     if (model.args !== undefined) args.push(...argsList(model.args, `strata.models.${id}.args`));
+    validateStrataServerArgs(command, args, `strata.models.${id} (combined args)`);
     models[id] = { args };
   }
   if (!Object.hasOwn(models, defaultModel)) throw new Error('strata.defaultModel must name a configured strata.models entry');
@@ -133,11 +145,14 @@ function managedLlmConfig(raw: unknown, cwd: string, serverUrl: string, selected
         return [name, setting];
       }),
     );
+    const command = requiredString(item.command, `${key}.command`);
+    const args = item.args === undefined ? [] : argsList(item.args, `${key}.args`);
+    if (backend === 'strata') validateStrataServerArgs(command, args, `${key}.args`);
     models[id] = {
       backend,
-      command: requiredString(item.command, `${key}.command`),
+      command,
       cwd: resolve(cwd, requiredString(item.cwd ?? cwd, `${key}.cwd`)),
-      args: item.args === undefined ? [] : argsList(item.args, `${key}.args`),
+      args,
       env,
       model: requiredString(item.model ?? id, `${key}.model`),
     };
