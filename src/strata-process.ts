@@ -1,5 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { ForegroundProcess } from './foreground-process.js';
+import { ForegroundProcess, type ProcessExitReporter } from './foreground-process.js';
 import type { LlamaRouterClient } from './llama.js';
 import type { ManagedStrataConfig } from './types.js';
 
@@ -10,8 +10,9 @@ export class StrataProcess {
     private readonly config: ManagedStrataConfig,
     url: string,
     private readonly llama: LlamaRouterClient,
+    reportExit?: ProcessExitReporter,
   ) {
-    this.process = new ForegroundProcess(config, url, 'managed Strata', (model, signal) => this.waitForServer(model, signal));
+    this.process = new ForegroundProcess(config, url, 'managed Strata', (model, signal) => this.waitForServer(model, signal), reportExit);
   }
 
   get currentModel(): string | undefined { return this.process.currentModel; }

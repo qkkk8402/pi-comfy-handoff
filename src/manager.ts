@@ -195,7 +195,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const timers = new Set<NodeJS.Timeout>();
   const redactSecrets = (input: string): string => {
     let detail = input;
-    for (const secret of [config.token, config.comfyApiKey, config.llamaApiKey, config.civitaiApiKey]) {
+    for (const secret of [config.token, config.comfyApiKey, config.llamaApiKey, config.civitaiApiKey, config.hfToken]) {
       if (secret) detail = detail.split(secret).join('[redacted]');
     }
     return detail.replace(/Bearer\s+\S+/gi, 'Bearer [redacted]');
@@ -257,6 +257,9 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   }) as ComfyClient & ComfyAdapter;
   const llamaOptions = {
     backend: config.llmBackend, fetchImpl,
+    reportExit: (name: string, code: number | null, signal: NodeJS.Signals | null) => {
+      logger.log('error', `managed process exited unexpectedly model=${safeModelId(name)} code=${code} signal=${signal}`);
+    },
     onModelMismatch: (name: string, reported: string[]) => {
       logger.log('error', `model upstream mismatch ${modelDetails(name)} reported=[${reported.slice(0, 6).map(safeModelId).join(', ')}] total=${reported.length}`);
     },
@@ -267,7 +270,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
   const router = dependencies.llama ?? new LlamaRouterClient(config.llamaServerUrl, llamaOptions);
   const managedLlm = config.managedLlm ? new ManagedLlm(config.managedLlm, config.llamaServerUrl, llamaOptions) : undefined;
   const llama = managedLlm ?? router;
-  const strataProcess = config.strata ? new StrataProcess(config.strata, config.llamaServerUrl, router) : undefined;
+  const strataProcess = config.strata ? new StrataProcess(config.strata, config.llamaServerUrl, router, llamaOptions.reportExit) : undefined;
   const managedProcess = managedLlm ?? strataProcess;
   let vram = dependencies.vram;
   const waitForVramRelease = async (minFreeMiB?: number): Promise<void> => {
@@ -476,11 +479,12 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
     return op;
   };
 
-  const runModelConnection = async (op: ModelOperation, modelId?: string, reset = false, recoveryRunId?: string): Promise<void> => {
+  const runModelConnection = async (op: ModelOperation, modelId?: string, reset = false, recoveryRunId?: string, restoreOnFailure = false): Promise<void> => {
     const phase = (value: string) => {
       op.phase = value;
       logger.log('info', `model ${op.operation} id=${op.id} phase=${value} elapsed=${Math.floor((Date.now() - op.startedAt) / 1000)}s`);
     };
+    let previousModel: string | undefined;
     op.state = 'running';
     try {
       const runState = await runner.status();
@@ -499,7 +503,13 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       if (reset || target.status !== 'loaded') {
         const queue = await comfy.queue();
         if (queue.running.length || queue.pending.length) throw new Error('ComfyUI queue is not empty');
-        if (managedProcess && managedProcess.currentModel !== target.name) await managedProcess.stop();
+        if (managedProcess && managedProcess.currentModel !== target.name) {
+          const current = managedProcess.currentModel;
+          await managedProcess.stop();
+          if (restoreOnFailure && current && models.some(m => m.name === current && m.status === 'loaded')) {
+            previousModel = current;
+          }
+        }
         if (reset && target.status === 'loaded') {
           phase('llama_unload'); await llama.unload(target.name);
         }
@@ -518,9 +528,36 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
       acceptingInference = true;
       phase('loaded');
     } catch (error) {
+      let failure = redactClientError(error);
+      // Keep the model reservation until rollback finishes. Never replay the request
+      // against the old model or mark the requested switch as successful.
+      if (ready && previousModel && managedProcess) {
+        phase('restoring_previous_model');
+        try {
+          await managedProcess.stop();
+          await ensureComfyIdle();
+          await waitForVramRelease(config.minFreeMiB);
+          await ensureComfyIdle();
+          if (!ready) throw new Error('Manager is shutting down');
+          await strataProcess?.start(previousModel);
+          await runner.connect(previousModel);
+          if (!ready || managedProcess.currentModel !== previousModel ||
+              !(await listRoutedModels()).some(m => m.name === previousModel && m.status === 'loaded')) {
+            throw new Error('Restored model is not ready');
+          }
+          acceptingInference = true;
+          strataHandoff = undefined;
+          phase('previous_model_restored');
+          failure = `Switch failed. Restored previous model ${previousModel}. ${failure}`;
+        } catch (rollbackError) {
+          phase('previous_model_restore_failed');
+          failure = `Switch failed. Could not restore ${previousModel}: ${redactClientError(rollbackError)}. ${failure}`;
+        }
+      }
       op.state = 'failed';
-      op.error = redactClientError(error);
+      op.error = redactClientError(failure);
       logger.log('error', `model ${op.operation} id=${op.id} requested=${safeModelId(modelId)} model=${safeModelId(op.model || undefined)} failed: ${safeError(error)}`);
+      if (previousModel) throw new Error(op.error, { cause: error });
       throw error;
     } finally {
       op.elapsedMs = Date.now() - op.startedAt;
@@ -822,7 +859,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
               sendError(res, 503, 'Could not find the ComfyUI LoRA directory. Set loraDirectory in manager config.'); return;
             }
           }
-          const result = await downloadLoraFile(body.url, directory, config.loraMaxBytes, config.civitaiApiKey);
+          const result = await downloadLoraFile(body.url, directory, config.loraMaxBytes, config.civitaiApiKey, config.hfToken);
           sendJson(res, 200, result);
         } catch (error) {
           if (error instanceof HttpError) throw error;
@@ -831,6 +868,7 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
               invalid_url: 400, unsupported_source: 400, unsafe_redirect: 400, not_public: 400,
               not_found: 404, too_large: 413, invalid_file: 422, file_exists: 409,
               timeout: 504, upstream: 502, io: 500,
+              hf_access_required: 403, hf_access_denied: 403,
               civitai_key_required: 403, civitai_auth_failed: 403, civitai_forbidden: 403,
             };
             sendError(res, status[error.code], redactClientError(error.message));
@@ -1031,10 +1069,10 @@ export function createManager(config: ManagerConfig, dependencies: ManagerDepend
         const op = reserveModelConnection('connect', modelId, operationId);
         if (operationId) {
           sendJson(res, 202, { operationId });
-          void runModelConnection(op, modelId, reset).catch(() => undefined);
+          void runModelConnection(op, modelId, reset, undefined, true).catch(() => undefined);
           return;
         }
-        await runModelConnection(op, modelId, reset);
+        await runModelConnection(op, modelId, reset, undefined, true);
         sendJson(res, 200, { ready: true }); return;
       }
 

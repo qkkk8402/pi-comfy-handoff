@@ -45,6 +45,7 @@ test('first inference connects an unloaded managed Strata model and opt-out bloc
       res.setHeader('content-type', 'application/json');
       if (req.url === '/health') return res.end(JSON.stringify({ service: 'strata', model, loaded }));
       if (req.url === '/v1/status') return res.end(JSON.stringify({ service: 'strata', auto_load: true }));
+      if (req.url === '/v1/load' && model === 'broken') process.exit(139);
       if (req.url === '/v1/load') { loaded = true; return res.end('{"success":true}'); }
       if (req.url === '/v1/unload') { loaded = false; return res.end('{"success":true}'); }
       if (req.url === '/v1/chat/completions') return res.end(JSON.stringify({ model, request: JSON.parse(body) }));
@@ -64,7 +65,7 @@ test('first inference connects an unloaded managed Strata model and opt-out bloc
       models: {
         a: { preset: 'server', args: ['a'] },
         b: { preset: 'server', profile: 'second' },
-        broken: { args: ['process.exit(1)'] },
+        broken: { preset: 'server', args: ['broken'] },
       },
     },
   }, cwd, {});
@@ -127,6 +128,12 @@ test('first inference connects an unloaded managed Strata model and opt-out bloc
     });
     assert.equal(inference.status, 200);
     assert.equal((await inference.json() as { model: string }).model, 'b');
+
+    // Process exits while /v1/load is in flight, after the health probe.
+    const crashed = await connect('broken');
+    assert.equal(crashed.status, 502);
+    assert.match(await crashed.text(), /Restored previous model b/);
+    assert.equal((await inferB()).status, 200);
 
     const unload = await fetch(`${base}/llama/models/unload`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model: 'b' }),
@@ -293,7 +300,18 @@ test('named models switch protocols on one port and restart a direct server afte
       assert.equal((await infer('direct')).status, 502);
       assert.ok(lines.some(line => line.includes('model upstream mismatch public="direct" native="wrong-native" backend=openai reported=["native-direct"]')));
     } finally { direct.model = original; }
+    const failedSwitch = await post('/connect', { modelId: 'broken', operationId: 'failed-switch' });
+    assert.equal(failedSwitch.status, 202);
+    await waitFor(async () => (await fetch(base + '/status?operationId=failed-switch')).json(), state =>
+      state.modelOperation?.state === 'failed');
+    const restored = await (await fetch(base + '/status?operationId=failed-switch')).json();
+    assert.equal(restored.modelOperation.model, 'broken');
+    assert.equal(restored.modelOperation.phase, 'previous_model_restored');
+    assert.match(restored.modelOperation.error, /Restored previous model direct/);
+    assert.equal(restored.managerPhase, 'llm_ready');
+    assert.equal((await infer('direct')).status, 200);
     assert.equal((await infer('broken')).status, 502);
+    assert.ok(lines.some(line => line.includes('managed process exited unexpectedly model="broken" code=1')));
     assert.equal((await infer('citri')).status, 503);
     assert.equal((await post('/connect', { modelId: 'citri' })).status, 200);
     assert.equal((await post('/llama/models/unload', { model: 'citri' })).status, 200);

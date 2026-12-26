@@ -2,6 +2,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
+export type ProcessExitReporter = (model: string, code: number | null, signal: NodeJS.Signals | null) => void;
+
 /** Own one foreground server. Never adopt a process already using the configured port. */
 export class ForegroundProcess {
   private child?: ChildProcess;
@@ -14,6 +16,7 @@ export class ForegroundProcess {
     private readonly url: string,
     private readonly name: string,
     private readonly waitForServer: (model: string, signal: AbortSignal) => Promise<void>,
+    private readonly reportExit?: ProcessExitReporter,
   ) {}
 
   private get label(): string { return this.name[0]!.toUpperCase() + this.name.slice(1); }
@@ -43,7 +46,9 @@ export class ForegroundProcess {
         startup.abort(new Error(`Could not start ${this.name}: ${error.message}`, { cause: error }));
       });
       child.once('exit', (code, sig) => {
+        const unexpected = this.child === child && !this.stopping;
         clear();
+        if (unexpected) this.reportExit?.(model, code, sig);
         startup.abort(new Error(`${this.label} exited before readiness (${sig ?? code})`));
       });
       const aborted = new Promise<never>((_, reject) => {

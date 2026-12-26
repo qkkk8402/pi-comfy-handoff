@@ -64,9 +64,17 @@ CivitaiではモデルのバージョンIDを使います。
 { "action": "download", "url": "https://civitai.com/api/download/models/123456" }
 ```
 
-- Hugging Faceの公開LoRAとCivitaiのLoRA（`.safetensors`）に対応します。配布ページのURLやトークン付きURLは使わないでください。
+- Hugging FaceのLoRAとCivitaiのLoRA（`.safetensors`）に対応します。配布ページのURLやトークン付きURLは使わないでください。
 - `loraMaxBytes` は1ファイルの上限です。省略時は1 GiBです。ディスクの合計使用量には上限を設けていません。
 - 管理プロセスがGPUホストへ直接保存します。同名ファイルは上書きしません。取得後は `list` で名前を確認し、ワークフローの `LoraLoader` に指定してください。ダウンロードだけで生成設定は変わりません。
+
+### Hugging Face から 401 または 403 が返る場合
+
+まずリポジトリ名、リビジョン、ファイルのパスを確認してください。401 だけではファイルの有無は判定できません。[アクセス制限付きモデル](https://huggingface.co/docs/hub/models-gated) では事前にアカウントの利用承認を確認します。
+
+GPU ホストの Manager にのみ、対象に読み取り権限を持つトークンを環境変数 `HF_TOKEN` で設定して再起動します。変数名は `manager.json` の `hfTokenEnv` で変更できます。トークンを JSON、URL、チャットには書かないでください。Manager を利用できるユーザーに取得を許可する範囲に権限を絞ってください。
+
+Manager は最初に匿名でアクセスし、元の Hugging Face URL が 401 または 403 を返した場合だけ同じ URL へ認証付きで1度再試行します。リダイレクト先や Civitai にはこの認証ヘッダーを送りません。
 
 ### Civitaiの認証が必要な場合
 
@@ -89,7 +97,7 @@ Bashでは次のように起動すると、入力したキーをコマンド履�
 
 ## 定番ワークフローをプリセットとして使う
 
-Hermes と Pi は同じファイルを読みます。共通設定がない場合は従来の `.pi/comfy-presets.json` を使います。両方存在する場合は共通設定を優先し、マージはしません。[同梱テンプレートの利用例](hermes-migration.md#プリセットを導入する) もあります。
+Hermes と Pi は同じファイルを読みます。共通設定がない場合は従来の `.pi/comfy-presets.json` を使います。両方存在する場合は共通設定を優先し、マージはしません。両方とも存在しないプロジェクトでは、Hermes は[同梱の16プリセット](hermes-migration.md#プリセットを導入する)を利用でき、Pi の一覧は空になります。空のマニフェストを置くと一覧は空になり、壊れた設定はエラーになります。
 
 API形式でエクスポートしたワークフローをプロジェクト内に置き、`.comfy-handoff/presets.json` に名前と変更を許可する入力を定義します。[設定例](../examples/comfy-presets.example.json) と [標準のテキスト画像生成ワークフロー](../examples/text-to-image.api.json) を使う場合は、プロジェクトルートから次のように配置します。
 
